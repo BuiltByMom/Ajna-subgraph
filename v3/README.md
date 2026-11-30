@@ -26,6 +26,8 @@ Both ran on a graph-node on a development machine. The subgraph is not hosted an
 
 ## Setup
 
+Needs Node 20.18.1 or later, which graph-cli requires, and yarn.
+
 ```
 yarn install
 yarn configure sepolia
@@ -245,7 +247,7 @@ Indexing costs one `eth_call` for each contract read, and reads decide how fast 
 | A position's LP in a bucket | 3% | one read for each bucket a position event names |
 | Tokens, their scales in the pool, and loan terms | 3% | once each |
 
-Nothing is read twice in a block, and a `TransferLP` that moved no LP reads nothing. The next step, if syncing a busy network proves slow, is to declare these reads in the manifest so that graph-node makes them in parallel before the handler runs. That needs a newer `specVersion` and graph-cli than this package pins, and a pool template for each factory, because a declared read's contract address is fixed in the manifest and each factory has its own readers.
+Nothing is read twice in a block, and a `TransferLP` that moved no LP reads nothing. The next step, if syncing a busy network proves slow, is to declare these reads in the manifest so that graph-node makes them in parallel before the handler runs. That needs `specVersion` 1.2.0 or later, where this manifest declares 0.0.5, and a pool template for each factory, because a declared read's contract address is fixed in the manifest and each factory has its own readers.
 
 ## ABIs
 
@@ -371,5 +373,4 @@ export CHAIN_RPC=http://192.168.5.2:8545
 
 - A token can slow indexing down, though not stop it. Every event of its pool has the readers call it, and a call can be made to use all the gas graph-node allows a read. A node that gives up on such a call with a timeout, where geth reports it out of gas, would stall the subgraph: graph-node takes a timeout for a failure to reach the node, and asks again.
 - A `TransferLP` that names thousands of buckets and moves LP costs several reads for each bucket. A call that names thousands of LP transferors, borrower delegates or allowance indexes costs a store lookup for each. Each is bounded by the gas its transaction pays for.
-- On Linux, `yarn test` works on Ubuntu 22.04 only. graph-cli 0.56 asks for the Matchstick binary built for the Ubuntu version it runs on, and Matchstick 0.6.0 is published for Ubuntu 22 alone. On another version, download `binary-linux-22` from the release below and run it from this directory.
-- On Apple silicon newer than M2, `yarn test` fails with `Unsupported platform`, because graph-cli 0.56 does not recognise the CPU. Download `binary-macos-11-m1` from the [Matchstick 0.6.0 release](https://github.com/LimeChain/matchstick/releases/tag/0.6.0), the version `yarn test` uses, and run it from this directory instead.
+- On Linux, `yarn test` runs on x64 Ubuntu 22 and 24 only. graph-cli downloads the Matchstick binary built for Ubuntu 22 on both, and has none for other distributions or for arm64. CI runs it on Ubuntu 22.04; Ubuntu 24 has not been tried.

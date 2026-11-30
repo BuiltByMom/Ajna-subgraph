@@ -16,7 +16,7 @@
 # symbol are what it said in the block its first pool was created in, cut to 128 characters, or
 # "unknown" if it gave neither a string nor a bytes32. Its decimals are those it reported to the
 # factory, taken from that pool and not from the token: always 0 to 18.
-type Token @entity {
+type Token @entity(immutable: false) {
   id: Bytes!                # token address
   symbol: String!
   name: String!
@@ -33,7 +33,7 @@ type Token @entity {
   # # # # # # # # #
 
 # Ajna v3 has one factory per loan term. A token pair has at most one pool per factory.
-type PoolFactory @entity {
+type PoolFactory @entity(immutable: false) {
   id: Bytes!                # factory address
   loanTerm: BigInt!         # term of every loan in this factory's pools, in seconds
   poolCount: BigInt!        # number of pools deployed by the factory
@@ -42,7 +42,7 @@ type PoolFactory @entity {
   positionManagers: [PositionManager!]! @derivedFrom(field: "factory")
 }
 
-type Pool @entity {
+type Pool @entity(immutable: false) {
   id: Bytes!                         # pool address
   factory: PoolFactory!              # factory that deployed the pool
   loanTerm: BigInt!                  # term of every loan in the pool, in seconds
@@ -114,7 +114,7 @@ type Pool @entity {
   updatedAtTimestamp: BigInt!
 }
 
-type Bucket @entity {
+type Bucket @entity(immutable: false) {
   id: Bytes!                 # $poolAddress + '#' + $bucketIndex
   pool: Pool!
   poolAddress: String!
@@ -150,7 +150,7 @@ type Bucket @entity {
 }
 
 # A lender's LP in one bucket. Removed when the lender has no LP left there.
-type Lend @entity {
+type Lend @entity(immutable: false) {
   id: Bytes!                    # $bucketId + '|' + $lender
   pool: Pool!
   poolAddress: String!
@@ -183,7 +183,7 @@ type Lend @entity {
 # The place covers the queue from queueStart to queueStart + lpb. The part of it below the
 # bucket's queueHead has been funded (or given up), and can be claimed with removeQuoteToken or
 # removeCollateral.
-type ExitQueuePlace @entity {
+type ExitQueuePlace @entity(immutable: false) {
   id: Bytes!                    # $bucketId + '|' + $lender
   pool: Pool!
   bucket: Bucket!
@@ -210,7 +210,7 @@ enum LoanStatus {
 #
 # A loan with debt can be called by anyone once the block timestamp is past its expiry, or while
 # its collateral at the bucket price is worth less than 1.05 times its debt.
-type Loan @entity {
+type Loan @entity(immutable: false) {
   id: Bytes!                    # $poolAddress + '|' + $loanId
   pool: Pool!
   poolAddress: String!
@@ -241,7 +241,7 @@ type Loan @entity {
   updatedAtTimestamp: BigInt!
 }
 
-type Account @entity {
+type Account @entity(immutable: false) {
   id: Bytes!                # account address
   lends: [Lend!]! @derivedFrom(field: "account")
   loans: [Loan!]! @derivedFrom(field: "account")
@@ -261,7 +261,7 @@ enum SurplusAuctionKind {
 # plus whatever the previous auction of the same kind left unsold. The whole lot starts at a
 # price of 1,000,000,000 AJNA and the price halves every hour. Takes are accepted for 72 hours
 # after the kick, and every take belongs to the latest kick of its kind.
-type SurplusAuction @entity {
+type SurplusAuction @entity(immutable: false) {
   id: Bytes!                    # $poolAddress + '|' + $kind + '|' + $kickTime
   pool: Pool!
   kind: SurplusAuctionKind!
@@ -280,7 +280,7 @@ type SurplusAuction @entity {
 
 # An address a borrower has approved to borrow, pull collateral and move loans on their behalf
 # in a pool. Removed when the approval is revoked.
-type BorrowerDelegate @entity {
+type BorrowerDelegate @entity(immutable: false) {
   id: Bytes!                # $poolAddress + '|' + $borrower + '|' + $delegate
   pool: Pool!
   borrower: Bytes!
@@ -290,7 +290,7 @@ type BorrowerDelegate @entity {
 # An address a lender has approved to transfer LP to them in a pool. Removed when the approval is
 # revoked. One entity for each transferor, not a list on the lender: a lender can approve any
 # number, and a list would be stored again in full each time one of them changed.
-type LPTransferor @entity {
+type LPTransferor @entity(immutable: false) {
   id: Bytes!                # $poolAddress + '|' + $lender + '|' + $transferor
   pool: Pool!
   lender: Bytes!            # address of the lender the LP may be transferred to
@@ -298,7 +298,7 @@ type LPTransferor @entity {
 }
 
 # The LP allowances a lender has granted one spender in a pool.
-type LPAllowanceList @entity {
+type LPAllowanceList @entity(immutable: false) {
   id: Bytes!                # $poolAddress + '|' + $lender + '|' + $spender
   pool: Pool!
   lender: Bytes!            # owner of the LP
@@ -309,7 +309,7 @@ type LPAllowanceList @entity {
 # An LP allowance in a single bucket. Removed when it is used, revoked or reduced to zero. The
 # pool accepts an allowance for an index that is not a bucket; those grant nothing and are not
 # stored.
-type LPAllowance @entity {
+type LPAllowance @entity(immutable: false) {
   id: Bytes!                # $allowanceListId + '|' + $bucketIndex
   allowanceList: LPAllowanceList!
   index: Int!               # bucket index
@@ -324,7 +324,7 @@ type LPAllowance @entity {
 
 # Each pool factory has its own PositionManager, which issues NFTs that hold LP in that factory's
 # pools. The entity is created by the first event the manager emits.
-type PositionManager @entity {
+type PositionManager @entity(immutable: false) {
   id: Bytes!                # PositionManager address
   factory: PoolFactory!     # factory whose pools its positions hold LP in
   positionCount: BigInt!    # positions that exist: minted and not burned
@@ -339,7 +339,7 @@ type PositionManager @entity {
 # In the pool, the LP belongs to the PositionManager: the manager's address has a Lend in every
 # bucket where its positions hold LP, for all of them together. A PositionLend is one position's
 # part of it.
-type Position @entity {
+type Position @entity(immutable: false) {
   id: Bytes!                        # $positionManagerAddress + '|' + $tokenId
   positionManager: PositionManager!
   tokenId: BigInt!
@@ -352,7 +352,7 @@ type Position @entity {
 }
 
 # The LP a position holds in one bucket. Removed when the position has no LP left there.
-type PositionLend @entity {
+type PositionLend @entity(immutable: false) {
   id: Bytes!                    # $positionId + '|' + $bucketIndex
   position: Position!
   pool: Pool!

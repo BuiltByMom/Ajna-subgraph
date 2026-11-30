@@ -39,8 +39,8 @@ jobs:
     timeout-minutes: 10
 
   v3:
-    # `graph test` (graph-cli 0.56) downloads the Matchstick binary named for the runner's Ubuntu
-    # version, and Matchstick 0.6.0 is published for Ubuntu 22 only.
+    # Matchstick 0.6.0 is published for Ubuntu 22 only. graph-cli 0.98 downloads that binary on
+    # Ubuntu 24 as well, which has not been tried.
     runs-on: ubuntu-22.04
     defaults:
       run:
@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # graph-cli's dependencies no longer install on Node 16
+      # graph-cli 0.98 needs Node 20.18.1 or later
       - name: Use Node.js 24.x
         uses: actions/setup-node@v4
         with:

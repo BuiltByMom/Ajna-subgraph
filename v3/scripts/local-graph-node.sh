@@ -94,7 +94,8 @@ case "${1:-}" in
       echo "$deployed" >&2
       exit 1
     }
-    deployment=$(printf '%s\n' "$deployed" | sed -n 's/.*Build completed: \(Qm[A-Za-z0-9]*\).*/\1/p' | tail -1)
+    # graph-cli colours its output even into a pipe, with escape sequences between the words
+    deployment=$(printf '%s\n' "$deployed" | sed $'s/\x1b\\[[0-9;]*m//g' | sed -n 's/.*Build completed: \(Qm[A-Za-z0-9]*\).*/\1/p' | tail -1)
     if [ -z "$deployment" ]; then
       echo "could not tell which deployment graph-node made of:" >&2
       echo "$deployed" >&2

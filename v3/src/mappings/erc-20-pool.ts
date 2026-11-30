@@ -68,7 +68,7 @@ import {
 import { updateLend } from "../utils/pool/lend"
 import { createLoan, getLoanEntityId, loadLoan, refreshLoan } from "../utils/pool/loan"
 import { clearAllowances, decreaseAllowances, increaseAllowances } from "../utils/pool/lp-allowances"
-import { approveTransferors, revokeTransferors } from "../utils/pool/lp-transferors"
+import { setLPTransferors } from "../utils/pool/lp-transferors"
 import { countPoolAction, lendRate, loadPool, updatePool } from "../utils/pool/pool"
 import { SURPLUS_COLLATERAL, SURPLUS_QUOTE, kickSurplusAuction, takeSurplus } from "../utils/pool/surplus-auction"
 
@@ -295,14 +295,14 @@ export function handleApproveLPTransferors(event: ApproveLPTransferorsEvent): vo
   const pool = loadPool(event.address)
   recordLPManagement(pool, event.params.lender)
 
-  approveTransferors(pool.id, event.params.lender, event.params.transferors)
+  setLPTransferors(pool.id, event.params.lender, event.params.transferors, true)
 }
 
 export function handleRevokeLPTransferors(event: RevokeLPTransferorsEvent): void {
   const pool = loadPool(event.address)
   recordLPManagement(pool, event.params.lender)
 
-  revokeTransferors(pool.id, event.params.lender, event.params.transferors)
+  setLPTransferors(pool.id, event.params.lender, event.params.transferors, false)
 }
 
 export function handleIncreaseLPAllowance(event: IncreaseLPAllowanceEvent): void {

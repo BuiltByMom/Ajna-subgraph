@@ -1,4 +1,4 @@
-import { afterEach, assert, beforeEach, clearStore, describe, test } from "matchstick-as/assembly/index"
+import { afterEach, assert, beforeEach, clearStore, createMockedFunction, describe, test } from "matchstick-as/assembly/index"
 import { Address, BigInt, ethereum } from "@graphprotocol/graph-ts"
 
 import {
@@ -22,7 +22,7 @@ import { Deployment, allDeployments } from "../src/utils/deployments"
 import { getBucketId } from "../src/utils/pool/bucket"
 import { getLendId } from "../src/utils/pool/lend"
 import { getAllowanceId, getAllowanceListId } from "../src/utils/pool/lp-allowances"
-import { getTransferorListId } from "../src/utils/pool/lp-transferors"
+import { getLPTransferorId } from "../src/utils/pool/lp-transferors"
 import { THIRTY_DAYS, blockTimestamp, eventEntityId, testAddress, wad } from "./utils/common"
 import { createPool, createPoolCreatedEvent } from "./utils/erc-20-pool-factory-utils"
 import {
@@ -44,10 +44,12 @@ import {
 import {
   BucketState,
   LenderState,
+  PoolLenderState,
   PoolSnapshot,
   mockBucketInfo,
   mockBucketInfoReverts,
   mockLender,
+  mockLenderExitReverts,
   mockLenderReverts,
   mockLoanTerm,
   mockPoolSnapshot,
@@ -110,6 +112,42 @@ function mockBucket(index: i32, bucket: BucketState): void {
 
 function mockLenderIn(index: i32, lender: Address, state: LenderState): void {
   mockLender(deployment().poolInfoUtils, POOL, index, lender, state)
+}
+
+// What the pool itself answers for a lender who is not on the exit queue, in a bucket that holds
+// their LP as quote at an exchange rate of 1
+function lenderByPool(lp: BigInt, depositTime: BigInt): PoolLenderState {
+  const state = new PoolLenderState()
+  state.lp = lp
+  state.depositTime = depositTime
+  state.bucketLp = lp
+  state.bucketDeposit = lp
+  return state
+}
+
+// LENDER marked with all of their LP funded, read from the pool alone. The pool's bucketInfo and
+// bucketExchangeRate revert: with no LP left in the bucket there is nothing to value, and the
+// lend must not depend on them.
+function mockLenderExitFunded(lp: BigInt, queueStart: BigInt, queueHead: BigInt, claimableWorth: BigInt): void {
+  mockLenderExitReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, lp, blockTimestamp(101))
+  const index = ethereum.Value.fromUnsignedBigInt(BigInt.fromI32(INDEX))
+  createMockedFunction(
+    POOL,
+    "lenderExit",
+    "lenderExit(uint256,address):(bool,uint256,uint256,uint256,uint256,uint256,uint256)"
+  )
+    .withArgs([index, ethereum.Value.fromAddress(LENDER)])
+    .returns([
+      ethereum.Value.fromBoolean(true),
+      ethereum.Value.fromUnsignedBigInt(queueStart),
+      ethereum.Value.fromUnsignedBigInt(claimableWorth),
+      ethereum.Value.fromUnsignedBigInt(queueHead),
+      ethereum.Value.fromUnsignedBigInt(BigInt.zero()),
+      ethereum.Value.fromUnsignedBigInt(BigInt.zero()),
+      ethereum.Value.fromUnsignedBigInt(BigInt.zero())
+    ])
+  createMockedFunction(POOL, "bucketInfo", "bucketInfo(uint256):(uint256,uint256,uint256)").withArgs([index]).reverts()
+  createMockedFunction(POOL, "bucketExchangeRate", "bucketExchangeRate(uint256):(uint256)").withArgs([index]).reverts()
 }
 
 // LENDER deposits `amount` quote into the bucket at INDEX, alone, at an exchange rate of 1
@@ -471,14 +509,14 @@ describe("ERC20Pool lender events", () => {
     assert.fieldEquals("Pool", POOL.toHexString(), "updatedAtBlockNumber", "103")
   })
 
-  test("records an event whose bucket and lend cannot be read, and catches up at the next event", () => {
+  test("records an event whose bucket cannot be read, takes the lend from the pool, and catches up", () => {
     // A deposit in a block where PoolInfoUtils has no code yet: every read of it fails. Stopping
     // here would leave the subgraph unable to get past the block.
     const snapshot = new PoolSnapshot()
     snapshot.poolSize = wad(1000)
     mockPool(snapshot)
     mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
-    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER)
+    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, lenderByPool(wad(1000), blockTimestamp(101)))
     const event = createAddQuoteTokenEvent(POOL, 101, 0, LENDER, INDEX, wad(1000), wad(1000))
     handleAddQuoteToken(event)
 
@@ -492,10 +530,18 @@ describe("ERC20Pool lender events", () => {
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "bucketPrice", "0")
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "deposit", "0")
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "exchangeRate", "0")
-    // the lender's position is not known yet
-    assert.entityCount("Lend", 0)
+    // The lender's position is what the pool itself says. If this were their only event, there
+    // would be no later one to create it.
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "liveLpb", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpbValueInQuote", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "fundedValueInQuote", "0")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "marked", "false")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "depositTime", blockTimestamp(101).toString())
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "updatedAtBlockNumber", "101")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "account", LENDER.toHexString())
 
-    // the reader is deployed, and the lender's next action brings both up to date
+    // the reader is deployed, and the lender's next action brings the bucket up to date
     mockBucket(INDEX, quoteBucket(wad(1500), wad(1500)))
     mockLenderIn(INDEX, LENDER, unmarkedLender(wad(1500), wad(1500), blockTimestamp(102)))
     handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 102, 0, LENDER, INDEX, wad(500), wad(500)))
@@ -505,24 +551,155 @@ describe("ERC20Pool lender events", () => {
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "exchangeRate", "1")
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "updatedAtBlockNumber", "102")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1500")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "updatedAtBlockNumber", "102")
   })
 
-  test("keeps a bucket and a lend as they were while they cannot be read, apart from the bucket's t0 debt", () => {
+  test("keeps a bucket as it was while the reader cannot be read, apart from its t0 debt", () => {
     depositQuote(wad(1000), 101)
 
     // a later block in which the reader does not answer; debt has been drawn from the bucket
     mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(400))
-    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER)
+    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, lenderByPool(wad(900), blockTimestamp(101)))
     handleRemoveQuoteToken(createRemoveQuoteTokenEvent(POOL, 102, 0, LENDER, INDEX, wad(100), wad(100)))
 
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "deposit", "1000")
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "bucketPrice", "100")
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "updatedAtBlockNumber", "101")
-    // read from the pool itself, so it still follows
+    // read from the pool itself, so they still follow
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "t0debt", "400")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "900")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "updatedAtBlockNumber", "102")
+    assert.entityCount("RemoveQuoteToken", 1)
+  })
+
+  test("values a lend read from the pool at the pool's exchange rate, rounded down", () => {
+    mockPool(new PoolSnapshot())
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    // 3e-18 LP at a rate of 1.5 is worth 4.5e-18, which no token amount can be
+    const state = lenderByPool(BigInt.fromI32(3), blockTimestamp(101))
+    state.exchangeRate = BigInt.fromString("1500000000000000000")
+    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, state)
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, 0, LENDER, INDEX, wad(1), wad(1)))
+
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "0.000000000000000003")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpbValueInQuote", "0.000000000000000004")
+  })
+
+  test("a lend read from the pool is worth nothing in a bucket that holds nothing", () => {
+    mockPool(new PoolSnapshot())
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    // LP is left, but neither deposit nor collateral: the pool reports an exchange rate of 1
+    const state = lenderByPool(wad(1000), blockTimestamp(101))
+    state.bucketDeposit = wad(0)
+    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, state)
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, 0, LENDER, INDEX, wad(1000), wad(1000)))
+
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "liveLpb", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpbValueInQuote", "0")
+
+    // collateral alone gives the LP its worth
+    state.bucketCollateral = wad(10)
+    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, state)
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 102, 0, LENDER, INDEX, wad(1), wad(1)))
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpbValueInQuote", "1000")
+  })
+
+  test("a marked lend read from the pool splits into the LP the queue has funded and the rest", () => {
+    mockPool(new PoolSnapshot())
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    // a place from 200 to 1200 on a queue whose head is at 500: 300 LP funded, 700 still live
+    const state = lenderByPool(wad(1000), blockTimestamp(101))
+    state.marked = true
+    state.queueStart = wad(200)
+    state.queueHead = wad(500)
+    state.claimableWorth = wad(310)
+    state.exchangeRate = BigInt.fromString("1100000000000000000")
+    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, state)
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, 0, LENDER, INDEX, wad(1), wad(1)))
+
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "marked", "true")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "liveLpb", "700")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "fundedValueInQuote", "310")
+    // 700 at 1.1, and the 310 the funded LP was worth
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpbValueInQuote", "1080")
+
+    // the head has not reached the place: nothing is funded
+    state.queueStart = wad(500)
+    state.claimableWorth = wad(0)
+    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, state)
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 102, 0, LENDER, INDEX, wad(1), wad(1)))
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "liveLpb", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpbValueInQuote", "1100")
+
+    // a head past the start of a lender who is not marked funds nothing either
+    state.marked = false
+    state.queueStart = wad(0)
+    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, state)
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 103, 0, LENDER, INDEX, wad(1), wad(1)))
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "liveLpb", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "marked", "false")
+  })
+
+  test("a lend read from the pool whose LP is all funded is worth what it was funded at", () => {
+    mockPool(new PoolSnapshot())
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    // the head is at the end of the place: no LP is left in the bucket, which is not asked what it is worth
+    mockLenderExitFunded(wad(1000), wad(0), wad(1000), wad(1040))
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, 0, LENDER, INDEX, wad(1), wad(1)))
+
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "liveLpb", "0")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "fundedValueInQuote", "1040")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpbValueInQuote", "1040")
+
+    // and the same when the head is far past it
+    mockLenderExitFunded(wad(1000), wad(0), wad(5000), wad(1040))
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 102, 0, LENDER, INDEX, wad(1), wad(1)))
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "liveLpb", "0")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "updatedAtBlockNumber", "102")
+  })
+
+  test("removes the lend of a lender with no LP left, whether or not the reader can be read", () => {
+    depositQuote(wad(1000), 101)
+
+    // the pool says the LP is gone; the reader is not asked
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, lenderByPool(wad(0), wad(0)))
+    handleRemoveQuoteToken(createRemoveQuoteTokenEvent(POOL, 102, 0, LENDER, INDEX, wad(1000), wad(1000)))
+
+    assert.notInStore("Lend", lendId(POOL, INDEX, LENDER))
+  })
+
+  test("leaves a lend as it is when neither the reader nor the pool says where the lender stands", () => {
+    depositQuote(wad(1000), 101)
+
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    mockLenderExitReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, wad(900), blockTimestamp(101))
+    handleRemoveQuoteToken(createRemoveQuoteTokenEvent(POOL, 102, 0, LENDER, INDEX, wad(100), wad(100)))
+
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1000")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "updatedAtBlockNumber", "101")
-    assert.entityCount("RemoveQuoteToken", 1)
+
+    // and creates none for a lender it has not seen
+    mockLenderExitReverts(deployment().poolInfoUtils, POOL, INDEX, OTHER_LENDER, wad(50), blockTimestamp(103))
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 103, 0, OTHER_LENDER, INDEX, wad(50), wad(50)))
+    assert.notInStore("Lend", lendId(POOL, INDEX, OTHER_LENDER))
+    assert.entityCount("AddQuoteToken", 2)
+
+    // the pool says where the lender stands, but not what LP in the bucket is worth
+    const index = ethereum.Value.fromUnsignedBigInt(BigInt.fromI32(INDEX))
+    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, lenderByPool(wad(800), blockTimestamp(101)))
+    createMockedFunction(POOL, "bucketExchangeRate", "bucketExchangeRate(uint256):(uint256)").withArgs([index]).reverts()
+    handleRemoveQuoteToken(createRemoveQuoteTokenEvent(POOL, 104, 0, LENDER, INDEX, wad(100), wad(100)))
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1000")
+
+    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, lenderByPool(wad(700), blockTimestamp(101)))
+    createMockedFunction(POOL, "bucketInfo", "bucketInfo(uint256):(uint256,uint256,uint256)").withArgs([index]).reverts()
+    handleRemoveQuoteToken(createRemoveQuoteTokenEvent(POOL, 105, 0, LENDER, INDEX, wad(100), wad(100)))
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "updatedAtBlockNumber", "101")
   })
 
   test("reads each pool through the readers of its own factory", () => {
@@ -750,47 +927,88 @@ describe("ERC20Pool LP events", () => {
     assert.entityCount("LPAllowance", 0)
   })
 
-  test("revoking transferors a lender never approved stores no list", () => {
+  test("revoking transferors a lender never approved stores nothing", () => {
     handleRevokeLPTransferors(createRevokeLPTransferorsEvent(POOL, 101, 0, LENDER, [testAddress(0x9001)]))
 
-    assert.entityCount("LPTransferorList", 0)
+    assert.entityCount("LPTransferor", 0)
   })
 
   test("LP transferors follow approvals and revocations", () => {
-    const listId = getTransferorListId(POOL, LENDER).toHexString()
     const first = testAddress(0x9001)
     const second = testAddress(0x9002)
+    const firstId = getLPTransferorId(POOL, LENDER, first).toHexString()
+    const secondId = getLPTransferorId(POOL, LENDER, second).toHexString()
 
     handleApproveLPTransferors(createApproveLPTransferorsEvent(POOL, 101, 0, LENDER, [first, second]))
-    assert.fieldEquals("LPTransferorList", listId, "pool", POOL.toHexString())
-    assert.fieldEquals("LPTransferorList", listId, "lender", LENDER.toHexString())
-    assert.fieldEquals(
-      "LPTransferorList",
-      listId,
-      "transferors",
-      "[" + first.toHexString() + ", " + second.toHexString() + "]"
-    )
+    assert.fieldEquals("LPTransferor", firstId, "pool", POOL.toHexString())
+    assert.fieldEquals("LPTransferor", firstId, "lender", LENDER.toHexString())
+    assert.fieldEquals("LPTransferor", firstId, "transferor", first.toHexString())
+    assert.fieldEquals("LPTransferor", secondId, "transferor", second.toHexString())
+    assert.entityCount("LPTransferor", 2)
 
-    // approving a transferor again does not list it twice
+    // approving a transferor again changes nothing
     handleApproveLPTransferors(createApproveLPTransferorsEvent(POOL, 102, 0, LENDER, [first]))
-    assert.fieldEquals(
-      "LPTransferorList",
-      listId,
-      "transferors",
-      "[" + first.toHexString() + ", " + second.toHexString() + "]"
-    )
+    assert.entityCount("LPTransferor", 2)
 
-    handleRevokeLPTransferors(createRevokeLPTransferorsEvent(POOL, 103, 0, LENDER, [first]))
-    assert.fieldEquals("LPTransferorList", listId, "transferors", "[" + second.toHexString() + "]")
+    // revoking one transferor, and one that was never approved
+    handleRevokeLPTransferors(createRevokeLPTransferorsEvent(POOL, 103, 0, LENDER, [first, testAddress(0x9003)]))
+    assert.notInStore("LPTransferor", firstId)
+    assert.fieldEquals("LPTransferor", secondId, "transferor", second.toHexString())
+    assert.entityCount("LPTransferor", 1)
 
-    // the list goes when its last transferor is revoked
     handleRevokeLPTransferors(createRevokeLPTransferorsEvent(POOL, 104, 0, LENDER, [second]))
-    assert.notInStore("LPTransferorList", listId)
+    assert.entityCount("LPTransferor", 0)
 
     // each call counts for the pool and for the lender who made it, not for the transferors
     assert.fieldEquals("Account", LENDER.toHexString(), "txCount", "4")
     assert.notInStore("Account", first.toHexString())
     assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "4")
+  })
+
+  test("a transferor approved by one lender is not a transferor of another, or in another pool", () => {
+    const transferor = testAddress(0x9001)
+    const otherPool = testAddress(0x2001)
+    createPool(deployment(), otherPool, COLLATERAL, QUOTE, new PoolSnapshot(), CREATED_AT)
+
+    handleApproveLPTransferors(createApproveLPTransferorsEvent(POOL, 101, 0, LENDER, [transferor]))
+    handleApproveLPTransferors(createApproveLPTransferorsEvent(POOL, 101, 1, OTHER_LENDER, [transferor]))
+    handleApproveLPTransferors(createApproveLPTransferorsEvent(otherPool, 101, 2, LENDER, [transferor]))
+    assert.entityCount("LPTransferor", 3)
+
+    // one lender's revocation in one pool leaves the other two approvals
+    handleRevokeLPTransferors(createRevokeLPTransferorsEvent(POOL, 102, 0, LENDER, [transferor]))
+    assert.notInStore("LPTransferor", getLPTransferorId(POOL, LENDER, transferor).toHexString())
+    assert.fieldEquals(
+      "LPTransferor",
+      getLPTransferorId(POOL, OTHER_LENDER, transferor).toHexString(),
+      "lender",
+      OTHER_LENDER.toHexString()
+    )
+    assert.fieldEquals(
+      "LPTransferor",
+      getLPTransferorId(otherPool, LENDER, transferor).toHexString(),
+      "pool",
+      otherPool.toHexString()
+    )
+  })
+
+  test("a call that names many transferors stores each on its own", () => {
+    const many: Address[] = []
+    for (let i = 0; i < 300; i++) many.push(testAddress(0x10000 + i))
+
+    handleApproveLPTransferors(createApproveLPTransferorsEvent(POOL, 101, 0, LENDER, many))
+    assert.entityCount("LPTransferor", 300)
+
+    // one of them revoked touches that one entity
+    handleRevokeLPTransferors(createRevokeLPTransferorsEvent(POOL, 102, 0, LENDER, [many[150]]))
+    assert.entityCount("LPTransferor", 299)
+    assert.notInStore("LPTransferor", getLPTransferorId(POOL, LENDER, many[150]).toHexString())
+    assert.fieldEquals(
+      "LPTransferor",
+      getLPTransferorId(POOL, LENDER, many[299]).toHexString(),
+      "transferor",
+      many[299].toHexString()
+    )
   })
 })
 

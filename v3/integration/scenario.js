@@ -144,13 +144,16 @@ async function main() {
   const P2 = await deployPool(d30, coll8, quote18, wad(2))
 
   // The 7-day deployment the other way round, as on Sepolia: its factory first. A pool is created
-  // and deposited into before the readers exist, so the subgraph has to index a deposit whose
-  // bucket and lend it cannot read yet.
+  // and deposited into before the readers exist, so the subgraph has to index deposits whose
+  // bucket it cannot read yet. lenderA comes back to the pool later. lenderB never does: no later
+  // event names them there, so their Lend has to come from what the pool itself holds.
   const d7 = { description: "7-day loan term, readers deployed after the first deposit" }
   d7.factory = await chain.deploy(deployer, built.factory, [ajna.address, 7 * DAYS], libraries)
   const P3 = await deployPool(d7, coll, quote) // the same pair as P1, under another factory
   await fund(lenderA, quote, 1_000_000, P3)
   await send(lenderA, pool(P3), "addQuoteToken", [wad(1000), I2, NO_EXPIRY])
+  await fund(lenderB, quote, 1_000_000, P3)
+  await send(lenderB, pool(P3), "addQuoteToken", [wad(400), I2, NO_EXPIRY])
   const unreadableBlock = await chain.blockNumber()
   d7.info = await chain.deploy(deployer, built.info, [], libraries)
   d7.multicall = await chain.deploy(deployer, built.multicall, [d7.info.address])

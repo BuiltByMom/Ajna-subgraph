@@ -287,12 +287,14 @@ type BorrowerDelegate @entity {
   delegate: Bytes!
 }
 
-# LP transferors a lender has approved in a pool. Removed when none are left.
-type LPTransferorList @entity {
-  id: Bytes!                # $poolAddress + '|' + $lender
+# An address a lender has approved to transfer LP to them in a pool. Removed when the approval is
+# revoked. One entity for each transferor, not a list on the lender: a lender can approve any
+# number, and a list would be stored again in full each time one of them changed.
+type LPTransferor @entity {
+  id: Bytes!                # $poolAddress + '|' + $lender + '|' + $transferor
   pool: Pool!
-  lender: Bytes!
-  transferors: [Bytes!]!    # addresses allowed to transfer LP to the lender
+  lender: Bytes!            # address of the lender the LP may be transferred to
+  transferor: Bytes!        # address allowed to make the transfer
 }
 
 # The LP allowances a lender has granted one spender in a pool.

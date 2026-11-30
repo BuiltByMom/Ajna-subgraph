@@ -207,10 +207,82 @@ export function mockBucketInfoReverts(poolInfoUtils: Address, pool: Address, ind
     .returns([uintValue(t0debt)])
 }
 
-// PoolInfoUtils not answering for a lender in a bucket
-export function mockLenderReverts(poolInfoUtils: Address, pool: Address, index: i32, lender: Address): void {
+// What the pool itself answers for a lender in a bucket, which is all there is to read when
+// PoolInfoUtils cannot be: its lenderInfo and lenderExit for the lender, and its bucketInfo and
+// bucketExchangeRate for the bucket. All but `marked` and the deposit time are WADs.
+export class PoolLenderState {
+  lp: BigInt = ZERO_BI
+  depositTime: BigInt = ZERO_BI
+  marked: boolean = false
+  queueStart: BigInt = ZERO_BI
+  queueHead: BigInt = ZERO_BI
+  claimableWorth: BigInt = ZERO_BI
+  bucketLp: BigInt = ZERO_BI
+  bucketCollateral: BigInt = ZERO_BI
+  bucketDeposit: BigInt = ZERO_BI
+  exchangeRate: BigInt = ONE_WAD_BI
+}
+
+const LENDER_INFO_SIGNATURE = "lenderInfo(uint256,address):(uint256,uint256)"
+const LENDER_EXIT_SIGNATURE = "lenderExit(uint256,address):(bool,uint256,uint256,uint256,uint256,uint256,uint256)"
+
+function mockLenderPositionReverts(poolInfoUtils: Address, pool: Address, index: i32, lender: Address): void {
   createMockedFunction(poolInfoUtils, "lenderPosition", LENDER_POSITION_SIGNATURE)
     .withArgs([ethereum.Value.fromAddress(pool), indexValue(index), ethereum.Value.fromAddress(lender)])
+    .reverts()
+}
+
+function mockLenderInfo(pool: Address, index: i32, lender: Address, lp: BigInt, depositTime: BigInt): void {
+  createMockedFunction(pool, "lenderInfo", LENDER_INFO_SIGNATURE)
+    .withArgs([indexValue(index), ethereum.Value.fromAddress(lender)])
+    .returns([uintValue(lp), uintValue(depositTime)])
+}
+
+// PoolInfoUtils not answering for a lender in a bucket, as in a block before the contract was
+// deployed, while the pool itself does.
+export function mockLenderReverts(
+  poolInfoUtils: Address,
+  pool: Address,
+  index: i32,
+  lender: Address,
+  state: PoolLenderState
+): void {
+  mockLenderPositionReverts(poolInfoUtils, pool, index, lender)
+  mockLenderInfo(pool, index, lender, state.lp, state.depositTime)
+
+  createMockedFunction(pool, "lenderExit", LENDER_EXIT_SIGNATURE)
+    .withArgs([indexValue(index), ethereum.Value.fromAddress(lender)])
+    .returns([
+      ethereum.Value.fromBoolean(state.marked),
+      uintValue(state.queueStart),
+      uintValue(state.claimableWorth),
+      uintValue(state.queueHead),
+      uintValue(ZERO_BI),
+      uintValue(ZERO_BI),
+      uintValue(ZERO_BI)
+    ])
+  createMockedFunction(pool, "bucketInfo", "bucketInfo(uint256):(uint256,uint256,uint256)")
+    .withArgs([indexValue(index)])
+    .returns([uintValue(state.bucketLp), uintValue(state.bucketCollateral), uintValue(state.bucketDeposit)])
+  createMockedFunction(pool, "bucketExchangeRate", "bucketExchangeRate(uint256):(uint256)")
+    .withArgs([indexValue(index)])
+    .returns([uintValue(state.exchangeRate)])
+}
+
+// Neither PoolInfoUtils nor the pool's lenderExit answering for a lender: only the stored LP and
+// deposit time can be read.
+export function mockLenderExitReverts(
+  poolInfoUtils: Address,
+  pool: Address,
+  index: i32,
+  lender: Address,
+  lp: BigInt,
+  depositTime: BigInt
+): void {
+  mockLenderPositionReverts(poolInfoUtils, pool, index, lender)
+  mockLenderInfo(pool, index, lender, lp, depositTime)
+  createMockedFunction(pool, "lenderExit", LENDER_EXIT_SIGNATURE)
+    .withArgs([indexValue(index), ethereum.Value.fromAddress(lender)])
     .reverts()
 }
 
@@ -270,9 +342,7 @@ export function mockLender(
       uintValue(state.fundedWorth)
     ])
 
-  createMockedFunction(pool, "lenderInfo", "lenderInfo(uint256,address):(uint256,uint256)")
-    .withArgs([indexValue(index), ethereum.Value.fromAddress(lender)])
-    .returns([uintValue(state.lp), uintValue(state.depositTime)])
+  mockLenderInfo(pool, index, lender, state.lp, state.depositTime)
 }
 
 /*************/

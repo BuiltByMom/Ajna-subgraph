@@ -1,48 +1,30 @@
 import { Address, Bytes, store } from "@graphprotocol/graph-ts"
 
-import { LPTransferorList } from "../../../generated/schema"
+import { LPTransferor } from "../../../generated/schema"
 
-export function getTransferorListId(poolId: Bytes, lender: Bytes): Bytes {
-  return poolId.concat(Bytes.fromUTF8("|")).concat(lender)
+export function getLPTransferorId(poolId: Bytes, lender: Bytes, transferor: Bytes): Bytes {
+  const separator = Bytes.fromUTF8("|")
+  return poolId.concat(separator).concat(lender).concat(separator).concat(transferor)
 }
 
-function loadOrCreateTransferorList(poolId: Bytes, lender: Bytes): LPTransferorList {
-  const id = getTransferorListId(poolId, lender)
-  let list = LPTransferorList.load(id)
-  if (list == null) {
-    list = new LPTransferorList(id)
-    list.pool = poolId
-    list.lender = lender
-    list.transferors = []
+// One call approves or revokes a list of transferors. An LPTransferor exists while its transferor
+// is approved.
+//
+// The pool puts no limit on how many a lender approves, so each is its own small entity and a
+// call costs the subgraph in proportion to the addresses it names. A list kept on one entity
+// would be read and written whole for every call, however little the call changed.
+export function setLPTransferors(poolId: Bytes, lender: Bytes, transferors: Address[], approved: boolean): void {
+  for (let i = 0; i < transferors.length; i++) {
+    const id = getLPTransferorId(poolId, lender, transferors[i])
+    const exists = LPTransferor.load(id) != null
+    if (approved && !exists) {
+      const lpTransferor = new LPTransferor(id)
+      lpTransferor.pool = poolId
+      lpTransferor.lender = lender
+      lpTransferor.transferor = transferors[i]
+      lpTransferor.save()
+    } else if (!approved && exists) {
+      store.remove("LPTransferor", id.toHexString())
+    }
   }
-  return list
-}
-
-function saveOrRemoveTransferorList(list: LPTransferorList): void {
-  if (list.transferors.length != 0) {
-    list.save()
-  } else if (LPTransferorList.load(list.id) != null) {
-    store.remove("LPTransferorList", list.id.toHexString())
-  }
-}
-
-export function approveTransferors(poolId: Bytes, lender: Bytes, approved: Address[]): void {
-  const list = loadOrCreateTransferorList(poolId, lender)
-  const transferors = list.transferors
-  for (let i = 0; i < approved.length; i++) {
-    if (transferors.indexOf(approved[i]) == -1) transferors.push(approved[i])
-  }
-  list.transferors = transferors
-  saveOrRemoveTransferorList(list)
-}
-
-export function revokeTransferors(poolId: Bytes, lender: Bytes, revoked: Address[]): void {
-  const list = loadOrCreateTransferorList(poolId, lender)
-  const transferors = list.transferors
-  for (let i = 0; i < revoked.length; i++) {
-    const position = transferors.indexOf(revoked[i])
-    if (position != -1) transferors.splice(position, 1)
-  }
-  list.transferors = transferors
-  saveOrRemoveTransferorList(list)
 }

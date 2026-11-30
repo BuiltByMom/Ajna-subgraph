@@ -13,6 +13,8 @@
 //   { kind: "field",  entity, id, field, value }
 //   { kind: "absent", entity, id }
 // with ids and values written as a graph-node returns them.
+const { defaultAbiCoder: coder } = require("@ethersproject/abi")
+
 const { interfaceOf } = require("./chain")
 
 const POOL = interfaceOf("ERC20Pool")
@@ -23,6 +25,10 @@ const TOKEN = interfaceOf("tokens/ERC20")
 
 const ZERO_ADDRESS = "0x" + "00".repeat(20)
 const LAST_BUCKET = 7388n
+// the longest name or symbol the subgraph keeps, in UTF-16 code units (MAX_TOKEN_TEXT_LENGTH)
+const TEXT_LIMIT = 128
+// what a node says of a call the contract did not complete, as opposed to a call it could not make
+const REVERTED = /revert|out of gas|invalid opcode|invalid jump|bad instruction|stack (under|over)flow|vm execution error/i
 
 // the entity that records each event; the five LP rights events have none
 const EVENT_ENTITY = {
@@ -80,6 +86,47 @@ function eventId(event) {
   return event.transactionHash + index.match(/../g).reverse().join("")
 }
 
+// A token's name or symbol as the subgraph keeps it, from what the token answered in a block.
+// Anyone can deploy a pool for any token, so the answer may be anything, and this follows the
+// mapping step by step:
+//
+//   - the answer is taken as a string, or failing that its first 32 bytes as a bytes32, which is
+//     how some tokens return them; an answer that is neither, or none at all, gives "unknown"
+//   - a graph-node reads bytes that are not UTF-8 as replacement characters
+//   - the text is cut to TEXT_LIMIT, one unit sooner if that would split a character that takes two
+//   - null characters, which Postgres does not store, are dropped
+async function tokenText(chain, token, fn, block) {
+  let answer
+  try {
+    answer = await chain.rpc("eth_call", [{ to: token, data: TOKEN.encodeFunctionData(fn, []) }, "0x" + block.toString(16)])
+  } catch (error) {
+    if (!REVERTED.test(error.message)) throw error
+    return "unknown"
+  }
+
+  let bytes
+  try {
+    // a string is encoded as the bytes of its text
+    bytes = coder.decode(["bytes"], answer)[0]
+  } catch (error) {
+    if (answer.length < 2 + 64) return "unknown"
+    bytes = answer.slice(0, 2 + 64)
+  }
+  const text = Buffer.from(bytes.slice(2), "hex").toString("utf8")
+
+  let end = Math.min(text.length, TEXT_LIMIT)
+  const last = text.charCodeAt(end - 1)
+  if (text.length > TEXT_LIMIT && last >= 0xd800 && last <= 0xdbff) end -= 1
+  return text.slice(0, end).replace(/\u0000/g, "")
+}
+
+// the decimals a pool's scale for a token stands for: the scale is 10^(18 - decimals)
+function decimalsOfScale(scale) {
+  const digits = scale.toString()
+  if (!/^10{0,18}$/.test(digits)) throw new Error(`${digits} is not a scale a pool can have`)
+  return 19 - digits.length
+}
+
 async function expectations(chain, scenario, events, alias) {
   const head = scenario.headBlock
   const checks = []
@@ -101,7 +148,7 @@ async function expectations(chain, scenario, events, alias) {
   const eventCounts = {}
   const pools = {}
   const managers = {}
-  const tokens = {} // address -> number of pools using it
+  const tokens = {} // address -> { poolCount, and the pool, role and block the Token was created from }
   const pairKey = (...parts) => parts.join("|")
 
   for (const event of events) {
@@ -128,7 +175,12 @@ async function expectations(chain, scenario, events, alias) {
         failures: 0,
         flashloaned: {}
       }
-      for (const token of [args.collateral_, args.quote_]) tokens[token.toLowerCase()] = (tokens[token.toLowerCase()] || 0) + 1
+      // a Token is created by the first pool that names it, from what can be read in that pool's block
+      for (const [role, address] of [["collateral", args.collateral_], ["quote", args.quote_]]) {
+        const token = address.toLowerCase()
+        if (!tokens[token]) tokens[token] = { poolCount: 0, pool: args.pool_.toLowerCase(), role, block: event.block }
+        tokens[token].poolCount += 1
+      }
       continue
     }
 
@@ -189,18 +241,8 @@ async function expectations(chain, scenario, events, alias) {
         pool.delegates.set(pairKey(args.borrower, delegate), { borrower: args.borrower.toLowerCase(), delegate: delegate.toLowerCase() })
       }
     } else if (name === "ApproveLPTransferors" || name === "RevokeLPTransferors") {
-      // The pool keeps a flag for each transferor, in no order. The list is kept here in the order
-      // the events give it: an approval adds to the end, a revocation takes out. Every transferor
-      // ever named is remembered, to check the result against the pool's flags below.
-      const lender = args.lender.toLowerCase()
-      if (!pool.transferors.has(lender)) pool.transferors.set(lender, { approved: [], named: new Set() })
-      const { approved, named } = pool.transferors.get(lender)
-      for (const address of args.transferors) {
-        const transferor = address.toLowerCase()
-        named.add(transferor)
-        const position = approved.indexOf(transferor)
-        if (name === "ApproveLPTransferors" && position === -1) approved.push(transferor)
-        if (name === "RevokeLPTransferors" && position !== -1) approved.splice(position, 1)
+      for (const transferor of args.transferors) {
+        pool.transferors.set(pairKey(args.lender, transferor), { lender: args.lender.toLowerCase(), transferor: transferor.toLowerCase() })
       }
     } else if (name === "IncreaseLPAllowance" || name === "DecreaseLPAllowance" || name === "RevokeLPAllowance") {
       for (const index of args.indexes) allowance(args.owner, args.spender, index)
@@ -233,16 +275,16 @@ async function expectations(chain, scenario, events, alias) {
     if (BigInt(indexed) !== deployed) throw new Error(`factory ${factory} deployed ${deployed} pools but emitted ${indexed} PoolCreated`)
   }
 
+  // The token is not asked for its decimals, which it can change its mind about: they are the
+  // ones it gave the factory, which the pool keeps as a scale.
   count("Token", Object.keys(tokens).length)
   const decimalsOf = {}
-  for (const [token, poolCount] of Object.entries(tokens)) {
-    const [name] = await read(token, TOKEN, "name")
-    const [symbol] = await read(token, TOKEN, "symbol")
-    const [decimals] = await read(token, TOKEN, "decimals")
-    decimalsOf[token] = Number(decimals)
-    field("Token", token, "name", name)
-    field("Token", token, "symbol", symbol)
-    field("Token", token, "decimals", Number(decimals))
+  for (const [token, { poolCount, pool, role, block }] of Object.entries(tokens)) {
+    const [scale] = await read(pool, POOL, role === "quote" ? "quoteTokenScale" : "collateralScale")
+    decimalsOf[token] = decimalsOfScale(scale)
+    field("Token", token, "name", await tokenText(chain, token, "name", block))
+    field("Token", token, "symbol", await tokenText(chain, token, "symbol", block))
+    field("Token", token, "decimals", decimalsOf[token])
     field("Token", token, "poolCount", poolCount)
   }
 
@@ -255,7 +297,7 @@ async function expectations(chain, scenario, events, alias) {
   let placeCount = 0
   let allowanceCount = 0
   let delegateCount = 0
-  let transferorListCount = 0
+  let transferorCount = 0
   let loanCount = 0
   let auctionCount = 0
 
@@ -306,7 +348,9 @@ async function expectations(chain, scenario, events, alias) {
       field("Bucket", id, "escrowCollateral", decimal(escrowCollateral))
     }
 
-    // lends: one for each lender with LP in a bucket, and none for a lender who has left it
+    // Lends: one for each lender with LP in a bucket, and none for a lender who has left it. The
+    // LP and the deposit time are the pool's own record, which the mapping can always read, so a
+    // lender has a Lend even if their only event came before the reader contracts were deployed.
     for (const { index, lender } of pool.lends.values()) {
       const id = lendId(address, index, lender)
       const [lp, depositTime] = await read(address, POOL, "lenderInfo", [index, lender])
@@ -373,19 +417,15 @@ async function expectations(chain, scenario, events, alias) {
         absent("BorrowerDelegate", id)
       }
     }
-    for (const [lender, { approved, named }] of pool.transferors) {
-      const id = address + utf8("|") + lender.slice(2)
-      for (const transferor of named) {
-        const [flag] = await read(address, POOL, "approvedTransferors", [lender, transferor])
-        if (flag !== approved.includes(transferor)) {
-          throw new Error(`pool ${address}: the events and the pool disagree on whether ${lender} approves the transferor ${transferor}`)
-        }
-      }
-      if (approved.length === 0) {
-        absent("LPTransferorList", id)
+    for (const { lender, transferor } of pool.transferors.values()) {
+      const id = address + utf8("|") + alias(lender).slice(2) + utf8("|") + alias(transferor).slice(2)
+      const [approved] = await read(address, POOL, "approvedTransferors", [lender, transferor])
+      if (approved) {
+        transferorCount += 1
+        field("LPTransferor", id, "lender", alias(lender))
+        field("LPTransferor", id, "transferor", alias(transferor))
       } else {
-        transferorListCount += 1
-        field("LPTransferorList", id, "transferors", `[${approved.map(alias).join(", ")}]`)
+        absent("LPTransferor", id)
       }
     }
     for (const { owner, spender, index } of pool.allowances.values()) {
@@ -407,7 +447,7 @@ async function expectations(chain, scenario, events, alias) {
   count("ExitQueuePlace", placeCount)
   count("Loan", loanCount)
   count("BorrowerDelegate", delegateCount)
-  count("LPTransferorList", transferorListCount)
+  count("LPTransferor", transferorCount)
   count("LPAllowance", allowanceCount)
   count("SurplusAuction", auctionCount)
 
@@ -458,4 +498,4 @@ async function expectations(chain, scenario, events, alias) {
   return checks
 }
 
-module.exports = { decimal, expectations }
+module.exports = { decimal, expectations, tokenText }

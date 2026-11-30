@@ -13,6 +13,7 @@
 //   - a name and a symbol that are not text
 //   - a quote token whose `balanceOf` reverts, which makes the pool's readers revert
 //   - LP allowances for bucket indexes that are no bucket
+//   - hundreds of LP transferors approved in one call, which a pool puts no limit on
 //
 // It needs integration/hostile/ built by scripts/local-chain.sh, which runs this. It writes
 // integration/.out/hostile.json: the block it ended at, and what the subgraph must hold then,
@@ -157,6 +158,17 @@ async function main() {
   field("LPAllowance", listId + utf8("|4100"), "amount", "0.000000000000000001")
   absent("LPAllowance", listId + utf8(`|${far}`))
   absent("LPAllowance", listId + utf8(`|${MAX}`))
+
+  // 7. Four hundred transferors approved in one call, approved again, and every other one
+  // revoked. The subgraph keeps each as its own entity: kept as one list, every call would store
+  // the whole list again, and a lender could make that as long as they liked.
+  const crowd = Array.from({ length: 400 }, (_, i) => "0x" + (0xc0ffee0000n + BigInt(i)).toString(16).padStart(40, "0"))
+  await chain.send(lenderA, p1, "approveLPTransferors", [crowd])
+  await chain.send(lenderA, p1, "approveLPTransferors", [crowd])
+  await chain.send(lenderA, p1, "revokeLPTransferors", [crowd.filter((_, i) => i % 2 === 1)])
+  const transferorId = (transferor) => p1.address + utf8("|") + lenderA.slice(2) + utf8("|") + transferor.slice(2)
+  for (const i of [0, 398]) field("LPTransferor", transferorId(crowd[i]), "transferor", crowd[i])
+  for (const i of [1, 399]) absent("LPTransferor", transferorId(crowd[i]))
 
   await chain.mine()
   const headBlock = await chain.blockNumber()

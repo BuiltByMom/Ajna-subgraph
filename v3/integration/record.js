@@ -15,7 +15,8 @@
 //   - what the chain says the entities must hold once every event is handled: integration/expected.js
 //
 // The deployments' addresses are replaced by those of tests/fixtures/two-factories.json, the
-// config the tests run under in CI. Everything is mocked, so an address is only a label.
+// config the tests run under in CI. Everything is mocked, so an address is only a label. Under any
+// other config the test skips itself, and passes: CI requires the line it logs when it has run.
 const fs = require("fs")
 const path = require("path")
 
@@ -25,6 +26,8 @@ const { expectations } = require("./expected")
 
 const OUT = path.join(__dirname, ".out")
 const FIXTURE = "tests/fixtures/two-factories.json"
+// what the test logs once it has replayed the chain and made its checks; .github/workflows/tests.yml looks for it
+const RAN = "replayed the recorded chain"
 const TARGET = path.join(ROOT, "tests", "recorded", "local-chain.test.ts")
 
 /***********/
@@ -63,8 +66,12 @@ read("poolDetailsMulticall", "PoolInfoUtilsMulticall", "poolDetailsMulticall")
 read("poolBalanceDetails", "PoolInfoUtilsMulticall", "poolBalanceDetails")
 read("bucketInfo", "PoolInfoUtils", "bucketInfo")
 read("bucketT0Debt", "ERC20Pool", "bucketT0Debt")
-read("lenderPosition", "PoolInfoUtils", "lenderPosition")
 read("lenderInfo", "ERC20Pool", "lenderInfo")
+read("lenderPosition", "PoolInfoUtils", "lenderPosition")
+// what stands in for lenderPosition in a block the reader cannot be read in
+read("lenderExit", "ERC20Pool", "lenderExit")
+read("poolBucketInfo", "ERC20Pool", "bucketInfo")
+read("bucketExchangeRate", "ERC20Pool", "bucketExchangeRate")
 read("loanDetails", "ERC20Pool", "loanDetails")
 read("getPositionInfo", "PositionManager", "getPositionInfo")
 
@@ -209,7 +216,8 @@ async function main() {
   // in it, so the rest is left as it was last mocked.
   function probes(blockEvents) {
     const list = []
-    const add = (key, target, args) => list.push({ read: READS[key], target, args })
+    // `standsInFor` is the place in the list of a read this one is only made in place of, when that one reverts
+    const add = (key, target, args, standsInFor) => list.push({ read: READS[key], target, args, standsInFor }) - 1
     for (const factory of known.factories) add("loanTerm", factory, [])
     for (const token of known.tokens) for (const key of ["name", "symbol"]) add(key, token, [])
 
@@ -243,8 +251,11 @@ async function main() {
       add("poolDetailsMulticall", deployment.poolInfoUtilsMulticall, [address])
       add("poolBalanceDetails", deployment.poolInfoUtilsMulticall, [address])
       for (const { index, lender } of pool.lends.values()) {
-        add("lenderPosition", deployment.poolInfoUtils, [address, index, lender])
         add("lenderInfo", address, [index, lender])
+        const position = add("lenderPosition", deployment.poolInfoUtils, [address, index, lender])
+        add("lenderExit", address, [index, lender], position)
+        add("poolBucketInfo", address, [index], position)
+        add("bucketExchangeRate", address, [index], position)
       }
       for (const loanId of pool.loans) add("loanDetails", address, [loanId])
     }
@@ -289,15 +300,17 @@ async function main() {
         ]
       }))
     )
+    // no code at the address answers with nothing, which a graph-node treats as a revert
+    const reverted = (answer) => Boolean(answer.error) || answer.result === "0x"
     wanted.forEach((probe, i) => {
       const { read, target, args } = probe
+      if (probe.standsInFor !== undefined && !reverted(answers[probe.standsInFor])) return
       const argsCode = "[" + read.entry.inputs.map((input, k) => expression(input, args[k])).join(", ") + "]"
       const call = `${address(target)}, "${read.fn}", ${read.constant}, ${argsCode}`
 
       let outcome = "reverts"
       const answer = answers[i]
-      // no code at the address answers with nothing, which a graph-node treats as a revert
-      if (!answer.error && answer.result !== "0x") {
+      if (!reverted(answer)) {
         const values = plain(read.iface.decodeFunctionResult(read.fn, answer.result))
         outcome = "[" + read.entry.outputs.map((output, k) => expression(output, values[k])).join(", ") + "]"
       }
@@ -393,6 +406,8 @@ async function main() {
   out.push(`    }`)
   for (const { block } of blockFunctions) out.push(`    block${block}()`)
   out.push(`    expectations()`)
+  out.push(`    // CI looks for this line: a recording that skipped itself passes, having checked nothing`)
+  out.push(`    log.info("${RAN}: ${eventCount} events, ${expected.length} checks", [])`)
   out.push(`    clearStore()`)
   out.push(`  })`)
   out.push(`})`)

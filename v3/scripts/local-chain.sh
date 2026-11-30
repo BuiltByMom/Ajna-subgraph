@@ -41,9 +41,17 @@ LOCK="abis/ajna-v3.lock.json"
 # seconds to wait for anvil to answer
 START_TIMEOUT=60
 
+# Stops the node the pid file names, if that process is still an anvil. A node that died without
+# its file being removed leaves a number the system can give to any other process.
 stop() {
   if [ -f "$PIDFILE" ]; then
-    kill "$(cat "$PIDFILE")" 2>/dev/null || true
+    local pid
+    pid="$(cat "$PIDFILE")"
+    case "$(ps -p "$pid" -o comm= 2>/dev/null)" in
+      *anvil*) kill "$pid" 2>/dev/null || true ;;
+      "") ;;
+      *) echo "process ${pid} of ${PIDFILE} is not anvil any more: left alone" >&2 ;;
+    esac
     rm -f "$PIDFILE"
   fi
 }

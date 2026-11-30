@@ -36,7 +36,7 @@ yarn test
 
 `yarn configure <network>` reads `config/<network>.json` and writes `subgraph.yaml` and `src/config/deployments.ts`. Neither file is committed, so run it after cloning and whenever you switch networks. Run `yarn codegen` again afterwards.
 
-The tests run against whichever config was rendered last and cover every deployment in it. CI runs them with `tests/fixtures/two-factories.json`. The recorded chain in `tests/recorded/` needs that fixture's two deployments, and skips itself under any other config.
+The tests run against whichever config was rendered last and cover every deployment in it. CI runs them with `tests/fixtures/two-factories.json`. The recorded chain in `tests/recorded/` needs that fixture's two deployments, and skips itself under any other config. A skipped test passes, so CI also requires the line the recording logs once it has run.
 
 ## Deployments
 
@@ -95,9 +95,9 @@ Pools, buckets and lends are read through the `PoolInfoUtils` contracts. A read 
 
 - **Pool.** Keeps its last state, and its `updatedAtBlockNumber` does not advance. Two things still move: `t0debt`, which is read from the pool itself, and the borrow and lend rates when an `UpdateInterestRate` arrives.
 - **Bucket.** Keeps its last state apart from `t0debt`, which is also read from the pool itself. A bucket that did not exist yet is created with a zero price, deposit, collateral, LP and exchange rate, and an `updatedAtBlockNumber` of 0, because the event's entity points at it.
-- **Lend.** Left as it is. One that did not exist yet is not created.
+- **Lend.** Still follows the pool. Its LP and deposit time are stored values of the pool itself, and where the reader cannot say how much of the LP the exit queue has funded and what the rest is worth, the pool's own getters do. A lender whose only event came before the reader was deployed therefore has a `Lend`. The one difference is in `lpbValueInQuote`, which then values live LP at the exchange rate the pool reports and can be above the reader's figure in its last digits.
 
-Each catches up at the next event that names it. Loans and positions are read from the pool and the PositionManager themselves, and are not affected.
+A pool and a bucket catch up at the next event that names them. Loans and positions are read from the pool and the PositionManager themselves, and are not affected.
 
 ### Tokens
 
@@ -165,7 +165,7 @@ The pool emits its own events in the same calls, with the manager as the lender 
 
 ### Retention
 
-A `Lend` is removed when the lender has no LP left in the bucket, and an `ExitQueuePlace` when its last LP is claimed. A `BorrowerDelegate`, `LPAllowance` or `LPTransferorList` is removed when it is revoked or used up. A `PositionLend` is removed when the position has no LP left in the bucket, and a `Position` when its NFT is burned. Pools, buckets, loans and surplus auctions are kept: a closed loan stays, with the bucket and expiry it had.
+A `Lend` is removed when the lender has no LP left in the bucket, and an `ExitQueuePlace` when its last LP is claimed. A `BorrowerDelegate`, `LPAllowance` or `LPTransferor` is removed when it is revoked or used up. A `PositionLend` is removed when the position has no LP left in the bucket, and a `Position` when its NFT is burned. Pools, buckets, loans and surplus auctions are kept: a closed loan stays, with the bucket and expiry it had.
 
 ### Differences from the v2 schema
 
@@ -185,7 +185,7 @@ The v2 subgraph's Ajna token, grant fund and burn wrapper entities are not part 
 | `BorrowerDelegate` | New. |
 | `LPAllowanceList` | `allowances` is derived, and an empty list is kept. Ids are built from the raw address bytes. |
 | `LPAllowance` | Adds `allowanceList` and `amountWad`. An allowance for an index that is not a bucket, which the pool accepts, is not stored. |
-| `LPTransferorList` | Ids are built from the raw address bytes. |
+| `LPTransferor` | Replaces `LPTransferorList`: one entity for each transferor a lender has approved, with `pool`, `lender` and `transferor`, in place of one list for each lender. A pool does not limit how many a lender approves, and a list is stored again in full each time it changes. |
 | `PoolCreated` | Adds `collateralToken` and `quoteToken`. `poolType` is gone. |
 | `AddQuoteToken`, `MoveQuoteToken`, `RemoveQuoteToken` | `lup` is gone. |
 | `RemoveQuoteToken`, `RemoveCollateral` | Add `isExitClaim`. `amount` can be zero. |
@@ -234,13 +234,13 @@ CHAIN_NETWORK=<network> CHAIN_RPC=<archive endpoint> ./scripts/local-graph-node.
 
 ### Contract reads
 
-Indexing costs one `eth_call` for each contract read, and reads decide how fast the subgraph syncs. Over the local chain's 175 events graph-node made 411, about 2.3 an event:
+Indexing costs one `eth_call` for each contract read, and reads decide how fast the subgraph syncs. Over the local chain's 177 events graph-node made 424, about 2.4 an event:
 
 | Reads | Share | Made |
 | --- | --- | --- |
 | A pool's totals, rates, balances and surplus | 37% | three reads, once a block for each pool with an event |
-| A bucket | 30% | two reads, once a block for each bucket an event names |
-| A lender's position in a bucket | 20% | one or two reads, once a block for each lender an event names |
+| A bucket | 29% | two reads, once a block for each bucket an event names |
+| A lender's position in a bucket | 22% | one or two reads, once a block for each lender an event names, and up to three more where the reader cannot be read |
 | A loan | 6% | one read, once a block for each loan an event names |
 | A position's LP in a bucket | 3% | one read for each bucket a position event names |
 | Tokens, their scales in the pool, and loan terms | 3% | once each |
@@ -291,7 +291,7 @@ The unit tests mock every contract read with values written by hand. Three thing
 
 - two factories with different loan terms, each with its own PositionManager, and the same token pair under both
 - tokens of 6, 8 and 18 decimals
-- a deposit made before its factory's reader contracts are deployed
+- deposits made before their factory's reader contracts are deployed, one of them by a lender who never comes back to the pool
 - an exit queue place funded by a mark, a repayment, a loan move and a loan call, and claimed in collateral and in quote
 - loans repaid, redrawn on a debt-free loan's collateral, moved, improved, and called both with and without collateral to spare
 - a deposit and its withdrawal, a loan's whole life, and a position's whole life, each inside one transaction
@@ -308,6 +308,7 @@ The node starts at a fixed time and the scenario fixes the time between blocks, 
 - a name and a symbol that are not text
 - a quote token whose `balanceOf` reverts from its pool's first deposit on
 - LP allowances at indexes far past the last bucket
+- four hundred LP transferors approved in one call, approved again, and half of them revoked
 
 The token is `integration/hostile/src/HostileToken.sol`. These transactions come after the scenario's last block, so they are not in the recording; the unit tests cover the same cases with mocks. One attack is left out: a token whose calls burn all their gas. graph-node takes a node's out-of-gas error for a revert when it comes from geth, reth or nethermind, but it does not know anvil's wording, and would wait on this chain for ever.
 
@@ -339,8 +340,8 @@ Matchstick does not check everything a graph-node does: that each data source li
 `deploy` renders the subgraph for the local chain, builds it, deploys it and waits until it has indexed every block and is healthy. It fails, with graph-node's reason, if indexing does. `reconcile` (`integration/reconcile.js`) then makes three kinds of check:
 
 - the recorded test's checks of the chain's final state, against the entities the graph-node serves
-- for every `Pool`, `Bucket`, `Lend`, `Loan` and `PositionLend`, the fields read from the contracts, against the chain at the block the entity says it was refreshed in. These drift between events, so the recorded test cannot check them. Where the contracts offer another way to a value than the reader the mappings use, that way is taken: a token's `balanceOf` for a pool's balances, the pool's own `bucketInfo` for a bucket.
-- what the subgraph must hold after the hostile transactions: each hostile token's name, symbol and decimals, the pool whose readers its token broke, and the allowances
+- for every `Pool`, `Bucket`, `Lend`, `Loan` and `PositionLend`, the fields read from the contracts, against the chain at the block the entity says it was refreshed in. These drift between events, so the recorded test cannot check them. Where the contracts offer another way to a value than the reader the mappings use, that way is taken: a token's `balanceOf` for a pool's balances, the pool's own `bucketInfo` for a bucket. A `Lend` refreshed in a block its reader could not be read in is checked against the pool's own getters.
+- what the subgraph must hold after the hostile transactions: each hostile token's name, symbol and decimals, the pool whose readers its token broke, the allowances and the transferors
 
 `deploy` leaves the package configured for the local chain. Run `yarn configure <network>` and `yarn codegen` again before building for a real network or running the tests.
 
@@ -369,6 +370,6 @@ export CHAIN_RPC=http://192.168.5.2:8545
 ## Known issues
 
 - A token can slow indexing down, though not stop it. Every event of its pool has the readers call it, and a call can be made to use all the gas graph-node allows a read. A node that gives up on such a call with a timeout, where geth reports it out of gas, would stall the subgraph: graph-node takes a timeout for a failure to reach the node, and asks again.
-- A `TransferLP` that names thousands of buckets and moves LP costs several reads for each bucket.
+- A `TransferLP` that names thousands of buckets and moves LP costs several reads for each bucket. A call that names thousands of LP transferors, borrower delegates or allowance indexes costs a store lookup for each. Each is bounded by the gas its transaction pays for.
 - On Linux, `yarn test` works on Ubuntu 22.04 only. graph-cli 0.56 asks for the Matchstick binary built for the Ubuntu version it runs on, and Matchstick 0.6.0 is published for Ubuntu 22 alone. On another version, download `binary-linux-22` from the release below and run it from this directory.
 - On Apple silicon newer than M2, `yarn test` fails with `Unsupported platform`, because graph-cli 0.56 does not recognise the CPU. Download `binary-macos-11-m1` from the [Matchstick 0.6.0 release](https://github.com/LimeChain/matchstick/releases/tag/0.6.0), the version `yarn test` uses, and run it from this directory instead.

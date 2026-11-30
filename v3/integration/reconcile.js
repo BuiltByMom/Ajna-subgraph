@@ -18,7 +18,8 @@
 //   - for every Pool, Bucket, Lend, Loan and PositionLend, the fields read from the contracts,
 //     against the chain at the block the entity says it was refreshed in. These drift between
 //     events, so the recorded test cannot check them. Where the contracts offer another way to
-//     the same value than the reader the mappings use, that way is taken.
+//     the same value than the reader the mappings use, that way is taken. A Lend refreshed in a
+//     block its reader could not be read in is checked against the pool's own record.
 //
 // On the local chain it then makes the checks integration/hostile.js left in
 // integration/.out/hostile.json, at the block that script ended at: what the subgraph must hold
@@ -211,6 +212,7 @@ async function main() {
 
   let refreshed = 0
   let unread = 0
+  let byPool = 0
   const same = (what, actual, expected) => {
     refreshed += 1
     if (normalized(actual) !== String(expected)) failures.push(`${what}: ${normalized(actual)}, expected ${expected}`)
@@ -290,15 +292,35 @@ async function main() {
   )) {
     const block = Number(lend.updatedAtBlockNumber)
     const what = (name) => `Lend of ${lend.lender} in bucket ${lend.bucketIndex} of ${lend.pool.id} ${name} at block ${block}`
-    const [lp, marked, liveLp, liveWorth, fundedWorth] = await chain.call(
-      infoOf(lend.pool.id),
-      "lenderPosition",
-      [lend.pool.id, lend.bucketIndex, lend.lender],
-      block
-    )
-    const [poolLp, depositTime] = await chain.call(poolAt(lend.pool.id), "lenderInfo", [lend.bucketIndex, lend.lender], block)
+    const pool = poolAt(lend.pool.id)
+    const position = [lend.pool.id, lend.bucketIndex, lend.lender]
+    const [poolLp, depositTime] = await chain.call(pool, "lenderInfo", [lend.bucketIndex, lend.lender], block)
     same(what("lpb"), lend.lpb, decimal(poolLp))
-    same(what("lpb, by the reader"), lend.lpb, decimal(lp))
+
+    let marked, liveLp, liveWorth, fundedWorth
+    let byReader = null
+    try {
+      byReader = await chain.call(infoOf(lend.pool.id), "lenderPosition", position, block)
+    } catch (error) {
+      // no reader in that block, or one that reverts
+    }
+    if (byReader === null) {
+      // The reader could not be read in that block, so the mapping took the pool's own record:
+      // the LP the queue has funded from the lender's place on it, and the rest at the exchange
+      // rate the pool reports for the bucket, which is worth nothing if the bucket holds nothing.
+      byPool += 1
+      let queueStart, queueHead
+      ;[marked, queueStart, fundedWorth, queueHead] = await chain.call(pool, "lenderExit", [lend.bucketIndex, lend.lender], block)
+      const funded = marked && queueHead > queueStart ? queueHead - queueStart : 0n
+      liveLp = funded < poolLp ? poolLp - funded : 0n
+      const [, collateral, deposit] = await chain.call(pool, "bucketInfo", [lend.bucketIndex], block)
+      const [rate] = await chain.call(pool, "bucketExchangeRate", [lend.bucketIndex], block)
+      liveWorth = deposit === 0n && collateral === 0n ? 0n : (liveLp * rate) / WAD
+    } else {
+      let lp
+      ;[lp, marked, liveLp, liveWorth, fundedWorth] = byReader
+      same(what("lpb, by the reader"), lend.lpb, decimal(lp))
+    }
     same(what("marked"), lend.marked, marked)
     same(what("liveLpb"), lend.liveLpb, decimal(liveLp))
     same(what("lpbValueInQuote"), lend.lpbValueInQuote, decimal(liveWorth + fundedWorth))
@@ -349,7 +371,8 @@ async function main() {
   const refreshedFailures = failures.length - finalFailures
   console.log(
     `${refreshed - refreshedFailures} of ${refreshed} refreshed fields agree with the chain at the block they were read in` +
-      (unread === 0 ? "" : ` (${unread} entities have not been read from the contracts yet)`)
+      (unread === 0 ? "" : ` (${unread} entities have not been read from the contracts yet)`) +
+      (byPool === 0 ? "" : ` (${byPool} of the lends read from the pool itself, in a block its reader could not be read in)`)
   )
 
   /******************************************/

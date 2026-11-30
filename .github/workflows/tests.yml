@@ -70,12 +70,16 @@ jobs:
             yarn build
           done
 
-      # a manifest with several factories must keep building, and the tests cover every deployment
+      # A manifest with several factories must keep building, and the tests cover every deployment.
+      # The recorded chain skips itself under a config it does not stand on, and a skipped test
+      # passes, so under this config the line it logs once it has run must be there.
       - name: Build and Test with two factories
         run: |
+          set -o pipefail
           yarn configure tests/fixtures/two-factories.json
           yarn codegen
           yarn build
-          yarn test
+          yarn test | tee test.log
+          grep -q "replayed the recorded chain" test.log
 
     timeout-minutes: 10

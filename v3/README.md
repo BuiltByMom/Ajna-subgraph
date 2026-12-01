@@ -16,13 +16,15 @@ The subgraph indexes:
 - surplus auctions of quote and of collateral (`KickQuoteSurplusAuction`, `TakeQuoteSurplus`, `KickCollateralSurplusAuction`, `TakeCollateralSurplus`)
 - flashloans, interest rate changes and interest update failures
 - PositionManager positions and the LP they hold in each bucket (`Mint`, `MemorializePosition`, `MoveLiquidity`, `RedeemPosition`, `Burn`), with the NFT's transfers and approvals
+- on a network that has them, the grant fund (distribution periods, proposals, screening and funding votes, slates, executions and delegate rewards), the delegation of AJNA votes, and wraps in the burn wrapper: see [Grant fund](#grant-fund)
 
-Every event of the pool factory, the pool and the PositionManager is handled. graph-node v0.45.0 has indexed the subgraph twice, and both times what it served matched the chain:
+Every event of the pool factory, the pool, the PositionManager and the grant fund is handled. graph-node v0.45.0 has indexed the subgraph three times, and each time what it served matched the chain:
 
 - over a local chain that drives the contracts through every event, and then attacks the indexer with hostile tokens and arguments: see [Integration](#integration)
 - over the Sepolia deployment in `config/sepolia.json`, which by then had three deposits and two loans: see [Deploying](#deploying)
+- over the grant fund, the AJNA token and the burn wrapper on mainnet, from the token's deployment in 2022: see [The grant fund on mainnet](#the-grant-fund-on-mainnet)
 
-Both ran on a graph-node on a development machine. The subgraph is not hosted anywhere yet.
+All three ran on a graph-node on a development machine. The subgraph is not hosted anywhere yet.
 
 ## Setup
 
@@ -38,7 +40,17 @@ yarn test
 
 `yarn configure <network>` reads `config/<network>.json` and writes `subgraph.yaml` and `src/config/deployments.ts`. Neither file is committed, so run it after cloning and whenever you switch networks. Run `yarn codegen` again afterwards.
 
-The tests run against whichever config was rendered last and cover every deployment in it. CI runs them with `tests/fixtures/two-factories.json`. The recorded chain in `tests/recorded/` needs that fixture's two deployments, and skips itself under any other config. A skipped test passes, so CI also requires the line the recording logs once it has run.
+The tests run against whichever config was rendered last and cover every deployment in it. CI runs them with `tests/fixtures/two-factories.json`, and so should you:
+
+```
+yarn configure tests/fixtures/two-factories.json
+yarn codegen
+yarn test
+```
+
+- The recorded chain in `tests/recorded/` needs that fixture's two deployments, and skips itself under any other config. A skipped test passes, so CI also requires the line the recording logs once it has run.
+- The grant fund's suites need a config that has a grant fund, as the fixture has. Under one that has none, such as `config/sepolia.json`, the fund's types are not generated and those suites do not compile.
+- Under `config/mainnet.json`, which has a grant fund and no deployment, it is the pool suites that do not compile.
 
 ## Deployments
 
@@ -65,6 +77,27 @@ Ajna v3 has one pool factory per loan term, and each factory has its own Positio
 - Deploy the two reader contracts before the factory. A pool event indexed in a block where a reader has no code yet does not stop the subgraph, but what it would have read is missing until a later event: see [When a reader cannot be read](#when-a-reader-cannot-be-read). `yarn configure` does not check the order.
 
 Mappings must not assume a network has one factory, PositionManager or reader contract. `src/utils/deployments.ts` finds the deployment for the address that emitted an event, or for a pool through the pool's factory.
+
+### Grant fund contracts
+
+The grant fund, the AJNA token and the burn wrapper are not part of Ajna v3: they live on mainnet, and v3 changes none of them. A config names them under `grants`, and a network without them leaves the key out:
+
+```json
+{
+  "network": "mainnet",
+  "deployments": [],
+  "grants": {
+    "grantFund": { "address": "0x...", "startBlock": 18964103 },
+    "ajnaToken": { "address": "0x...", "startBlock": 15478977 },
+    "burnWrappedAjna": { "address": "0x...", "startBlock": 17913208 }
+  }
+}
+```
+
+- `grantFund` and `ajnaToken` go together: the fund's voting power is the token's delegated votes. `burnWrappedAjna` is optional.
+- Each start block is the block the contract was deployed in. The token's delegation is indexed from the start, because an account's delegate and votes are the result of every delegation since.
+- `ajnaToken` is the token votes are delegated in. On a network where AJNA is a bridged token with no votes, leave `grants` out.
+- `deployments` may be empty when `grants` is there. `config/mainnet.json` is such a config: the v3 pools are not deployed on mainnet, and the subgraph it renders indexes the grant fund alone. When they are deployed, add them to it.
 
 ## Design
 
@@ -165,13 +198,36 @@ A PositionManager issues NFTs that hold LP for their owners. Each pool factory h
 
 The pool emits its own events in the same calls, with the manager as the lender (`TransferLP`, `MoveQuoteToken`, `IncreaseLPAllowance`). `Pool.txCount` counts those, and `Mint`, `MemorializePosition`, `MoveLiquidity`, `RedeemPosition` and `Burn` count for the owner's `Account.txCount`. A transfer or an approval of the token changes who holds or may use it and is not counted.
 
+### Grant fund
+
+The grant fund pays AJNA out of its treasury in distribution periods. A period sets aside 3% of the treasury and has three stages: screening, in which proposals are made and voted on and the ten with most votes go through; funding, in which those ten are voted for or against, a vote of n costing n squared of the voter's funding voting power; and challenge, in which anyone may submit a slate of proposals to fund. After the period, the proposals of the winning slate can be executed, and whoever voted in both stages can claim a share of a tenth of the period's funds.
+
+- **What is added up from events.** The fund changes these by exactly an event's amount: the votes on a proposal and by a voter, in each stage (`VoteCast`), the delegate rewards claimed, and the AJNA requested by executed proposals. A funding vote costs the square of the voter's total on that proposal, so the cost of more votes is the difference of two squares, rounded as the fund rounds it.
+- **What is read from the fund.** No event carries these, and each is read as it stands at the end of the event's block, at most once a block:
+  - the treasury, when a period starts. Starting one returns what the last period did not spend and takes out the new period's funds. `FundTreasury` carries the treasury itself.
+  - a period's stage boundaries and the funds set aside for it, when it starts
+  - a voter's screening voting power, at their first vote in a period. It was fixed before the period began.
+  - a voter's funding voting power and what is left of it, and the period's `fundingVotePowerCast`, at a funding vote
+  - the proposals of a slate, when it is submitted. The event carries only the slate's hash.
+- **Which stage a vote is in.** The fund emits the same `VoteCast` in both stages. A vote up to the last block of the screening stage is a screening vote, and a later one a funding vote, which is the fund's own rule. Where the stages end is asked of the fund and stored as `screeningStageEndBlock` and `fundingStageEndBlock`: a test deployment can have other lengths than mainnet's.
+- **Which period a proposal is in.** `ProposalCreated` does not say. The fund accepts a proposal only in the screening stage of the latest period, so that is the one.
+- **A proposal's transfers.** A proposal is a list of AJNA transfers. The recipient and the amount of each are cut out of its 68 bytes of calldata, not ABI-decoded: the fund reads the recipient the same way and accepts anything in the 12 bytes above it, which a strict decoder refuses.
+- **Rewards.** A reward is counted in the period its event names, which is usually not the current one. It is paid out of the funds that period set aside, so it does not change the treasury. Nor does an execution.
+- **Delegation.** `Account.delegatedTo` follows `DelegateChanged`, and is null after an account takes its delegation back. `Account.delegatedFrom` is derived from it: an account can be the delegate of any number of others, and a list of them would be stored again in full each time one changed. `Account.tokensDelegated` is the balance the token's last `DelegateVotesChanged` reported for the account. The token's transfers and approvals are not indexed.
+- **Wraps.** The burn wrapper mints its token only when it burns the same amount of an account's AJNA, so a mint is recorded as a `BurnWrap` by the account that received it. Other transfers of the wrapped token are not indexed.
+- **Precision.** Votes are counted in AJNA: one AJNA delegated is one vote. Funding voting power is a number of votes squared, and above 100 million votes it has more than the 34 digits a `BigDecimal` keeps: the last digits are rounded. `DistributionPeriod.fundingVotePowerUsedWad` and `FundingVote.totalVotesCastWad` hold the exact integers, and the subgraph adds up on those.
+- **When the fund cannot be read.** A read that reverts does not stop the subgraph. The event is recorded, what is added up from events is still added up, and what could not be read keeps its last value, or stays null where it never had one (`DistributionPeriod.fundsAvailable`, `DistributionPeriodVote.screeningVotingPower`), until the next event that reads it. A slate that could not be read is stored without proposals.
+- **Ids.** A `DistributionPeriod`'s id is its number in four bytes, lowest first (`0x01000000` for period 1), as in v2. A `Proposal`'s id is its proposal id as 32 bytes, highest first, which is how the id appears in calldata.
+
+Grant fund events, delegations and wraps do not add to `Account.txCount`, which counts pool actions.
+
 ### Retention
 
-A `Lend` is removed when the lender has no LP left in the bucket, and an `ExitQueuePlace` when its last LP is claimed. A `BorrowerDelegate`, `LPAllowance` or `LPTransferor` is removed when it is revoked or used up. A `PositionLend` is removed when the position has no LP left in the bucket, and a `Position` when its NFT is burned. Pools, buckets, loans and surplus auctions are kept: a closed loan stays, with the bucket and expiry it had.
+A `Lend` is removed when the lender has no LP left in the bucket, and an `ExitQueuePlace` when its last LP is claimed. A `BorrowerDelegate`, `LPAllowance` or `LPTransferor` is removed when it is revoked or used up. A `PositionLend` is removed when the position has no LP left in the bucket, and a `Position` when its NFT is burned. Pools, buckets, loans and surplus auctions are kept: a closed loan stays, with the bucket and expiry it had. Nothing of the grant fund is removed.
 
 ### Differences from the v2 schema
 
-The v2 subgraph's Ajna token, grant fund and burn wrapper entities are not part of this subgraph.
+The grant fund, AJNA delegation and burn wrapper entities are at the end of the table. [MIGRATING.md](./MIGRATING.md) says which of their values differ from v2's.
 
 | Entity | Change |
 | ------ | ------ |
@@ -183,7 +239,7 @@ The v2 subgraph's Ajna token, grant fund and burn wrapper entities are not part 
 | `Lend` | Adds `account`, `marked`, `liveLpb`, `fundedValueInQuote` and `updatedAt*`. `lpbValueInQuote` includes LP the exit queue has funded. |
 | `ExitQueuePlace` | New. |
 | `Loan` | One per loan id, no longer one per borrower, and kept after it closes. The id is the pool address, `|`, and the loan id. Adds `loanId`, `counter`, `account`, `bucket`, `bucketIndex`, `status`, `t0Tp`, `inflatorAtDraw`, `expiry`, `movedFrom`, `movedTo`, `call` and the created, closed and updated blocks. `inLiquidation`, `liquidationAuction`, `t0Np` and `tokenIdsPledged` are gone. |
-| `Account` | `lends`, `loans`, `exitQueuePlaces` and `positions` are derived. `pools` and the liquidation, reserve auction and grant fields are gone. |
+| `Account` | `lends`, `loans`, `exitQueuePlaces` and `positions` are derived. `pools` and the liquidation and reserve auction fields are gone. Of the grant fields, `delegatedFrom`, `proposalsCreated` and `distributionPeriodVotes` are derived, `delegatedTo` is null after a delegation is taken back, and `proposalsExecuted` is gone. |
 | `BorrowerDelegate` | New. |
 | `LPAllowanceList` | `allowances` is derived, and an empty list is kept. Ids are built from the raw address bytes. |
 | `LPAllowance` | Adds `allowanceList` and `amountWad`. An allowance for an index that is not a bucket, which the pool accepts, is not stored. |
@@ -205,6 +261,16 @@ The v2 subgraph's Ajna token, grant fund and burn wrapper entities are not part 
 | `PositionLend` | The id is the position's id, `|`, and the bucket index. Adds `position`, `pool` and `updatedAt*`. `tokenId` is gone: use `position`. `lpbValueInQuote` is worked out from the bucket's exchange rate, not read from the pool. |
 | `Mint`, `Burn`, `MemorializePosition`, `RedeemPosition`, `MoveLiquidity`, `Approval`, `ApprovalForAll` | Add `positionManager`. `Burn` and `Approval` add `pool`, and `Burn` adds `owner`. `MoveLiquidity` adds `from`, `to`, `lpRedeemedFrom` and `lpAwardedTo`. `MemorializePosition.indexes` includes buckets where nothing was memorialized. |
 | `Transfer` | Adds `positionManager`. `token` is gone. Only transfers between holders are stored: v2 also stored the transfer of a mint and of a burn. |
+| `GrantFund` | Adds `distributionPeriod`, the latest period. `distributionPeriods` is derived. `treasury` is the fund's own figure. |
+| `DistributionPeriod` | Adds `grantFund`, `screeningStageEndBlock`, `fundingStageEndBlock`, `fundingVotePowerCast`, `fundingVotePowerUsedWad` and `updatedAtBlockNumber`. `slatesSubmitted`, `proposals` and `votes` are derived. `fundsAvailable` is read from the fund and can be null. `screeningVotesCast` is in whole votes. |
+| `Proposal` | The id is the proposal id as 32 bytes, highest first. Adds `proposer`. `params` is derived, and `distribution` is never null. |
+| `ProposalParams` | Adds `proposal` and `index`. |
+| `DistributionPeriodVote` | The voting power fields are `screeningVotingPower`, `fundingVotingPower` and `fundingRemainingVotingPower`, read from the fund. Adds `screeningVotesCast`, `hasClaimedReward`, `rewardClaimed` and `updatedAtBlockNumber`. `screeningVotes` and `fundingVotes` are derived. |
+| `ScreeningVote`, `FundingVote` | Add `distributionPeriodVote`. `votesCast` is derived. `FundingVote` adds `totalVotesCastWad`, and its `votingPowerUsed` is the square of its total. |
+| `FundedSlate` | Unchanged. |
+| `DistributionPeriodStarted`, `FundTreasury`, `ProposalCreated`, `VoteCast`, `FundedSlateUpdated`, `ProposalExecuted`, `DelegateRewardClaimed` | Amounts are `BigDecimal`, and the trailing underscores are gone from field names. `ProposalCreated` keeps `proposal`, `proposer`, `startBlock` and `endBlock`: the calls and the description are on `Proposal` and `ProposalParams`. `VoteCast` adds `proposal`, `stage`, `screeningVote` and `fundingVote`. `FundedSlateUpdated` has `distribution` and `fundedSlate`. `ProposalExecuted` adds `proposal`. `DelegateRewardClaimed` has `delegatee`, `distribution` and `rewardClaimed`. |
+| `DelegateChanged`, `DelegateVotesChanged` | Unchanged. |
+| `BurnWrap` | `account` is the account that wrapped. `wrapper` is gone. |
 
 ## Deploying
 
@@ -247,6 +313,8 @@ Indexing costs one `eth_call` for each contract read, and reads decide how fast 
 | A position's LP in a bucket | 3% | one read for each bucket a position event names |
 | Tokens, their scales in the pool, and loan terms | 3% | once each |
 
+The grant fund costs little. Over its whole history on mainnet, 763 events up to block 26531000, the handlers make 337 reads, less than one for every two events: four at each period's start, one at a voter's first vote in a period, two in a block with a funding vote, and one for each slate. Delegations and wraps read nothing.
+
 Nothing is read twice in a block, and a `TransferLP` that moved no LP reads nothing. The next step, if syncing a busy network proves slow, is to declare these reads in the manifest so that graph-node makes them in parallel before the handler runs. That needs `specVersion` 1.2.0 or later, where this manifest declares 0.0.5, and a pool template for each factory, because a declared read's contract address is fixed in the manifest and each factory has its own readers.
 
 ## ABIs
@@ -259,6 +327,8 @@ yarn configure <network>
 ```
 
 The script runs `forge build` in the checkout, so it needs Foundry and `jq`. `yarn configure` then fails if an ABI has an event without a handler in the manifest, or the manifest names an event the ABI no longer has. An event whose signature changed stops matching without any error at indexing time, so fix every mismatch it reports before deploying.
+
+`abis/grants/` holds the ABIs of the grant fund, the AJNA token and the burn wrapper, as [ajna-grants](https://github.com/ajna-finance/ajna-grants) builds them at the commit in `abis/grants/ajna-grants.lock.json`. Those contracts are deployed and do not change, so the script does not copy them: `yarn abis:check` verifies they are still the files the lock records. Three of their events are left without a handler on purpose, the token's `Transfer` and `Approval` and the wrapper's `Approval`, and `scripts/configure.js` lists them (`NOT_INDEXED`).
 
 ## Event totals
 
@@ -285,7 +355,7 @@ The script needs Foundry and `jq`, and runs the test for several quote and colla
 
 ## Integration
 
-The unit tests mock every contract read with values written by hand. Three things check the subgraph against the contracts themselves: a local chain, a recording of it that runs with the unit tests, and a graph-node indexing it.
+The unit tests mock every contract read with values written by hand. Three things check the pools' side of the subgraph against the contracts themselves: a local chain, a recording of it that runs with the unit tests, and a graph-node indexing it. The grant fund is checked against the one on mainnet: a recording of its whole history, and a graph-node indexing it.
 
 ### A local chain
 
@@ -312,6 +382,15 @@ The node starts at a fixed time and the scenario fixes the time between blocks, 
 - LP allowances at indexes far past the last bucket
 - four hundred LP transferors approved in one call, approved again, and half of them revoked
 
+Then it turns to the grant fund. The real fund checks what it is given, so a stranger controls little there: a proposal's description, which can be any bytes of any length, the 12 bytes above each recipient in its calldata, and how many transfers it lists. The local chain has no grant fund, so `integration/hostile/src/HostileGrantFund.sol` stands in for the fund, the AJNA token and the burn wrapper, and `hostile.js` adds the three to `integration/.out/local.json`. The stand-in goes further than a stranger could. It emits any event with any arguments, and reverts every read it was not told the answer to, as a fund does whose node cannot serve the block:
+
+- a period started on a fund that cannot be read at all
+- a description of half a megabyte, and one that is not text
+- a proposal of three hundred transfers, one with a recipient the fund accepts and an ABI decoder refuses, and a proposal whose calls are not transfers
+- a vote on a proposal nobody made, a vote with a reason that is not text, a slate that cannot be read, a claim for a period that never was, and a proposal executed twice
+- a second period on a fund that does answer, with stages three blocks long: screening votes up to the stage's last block, funding votes for and against, a slate that names a proposal nobody made, and a reward claimed for the first period
+- three hundred accounts delegating to one, a delegation to nobody, and the wrapped token minted, moved and burned
+
 The token is `integration/hostile/src/HostileToken.sol`. These transactions come after the scenario's last block, so they are not in the recording; the unit tests cover the same cases with mocks. One attack is left out: a token whose calls burn all their gas. graph-node takes a node's out-of-gas error for a revert when it comes from geth, reth or nethermind, but it does not know anvil's wording, and would wait on this chain for ever.
 
 ### The recorded chain
@@ -325,6 +404,24 @@ The token is `integration/hostile/src/HostileToken.sol`. These transactions come
 The checks cover what does not depend on when an entity was last refreshed: which entities exist, how many events were recorded, and the fields that change only through events naming the entity. That includes every value the subgraph adds up from events: the two collateral totals, the exit queue and its places, LP allowances and transferors, borrower delegates, surplus auctions and the AJNA they burned, loan status and the count of loans with debt, and positions with the LP they hold.
 
 The recording is committed and runs with the other tests. Record it again after changing the contracts' commit or the scenario; an unchanged chain produces the same file.
+
+### The recorded grant fund
+
+`tests/recorded/mainnet-grants.test.ts` is the grant fund's whole history on mainnet up to block 26531000, as a Matchstick test: 763 events over 11 distribution periods, with 53 proposals, 601 votes, 10 slates, 31 executions and 55 reward claims.
+
+```
+RPC_URL=<mainnet archive endpoint> node integration/record-grants.js config/mainnet.json 26531000
+```
+
+- every event of the fund, in order, with its real block, timestamp, transaction hash and log index
+- every read the handlers make, 337 in all, mocked with what the fund returned at the end of the event's block
+- 4,550 checks of the entities against the chain at the last block, worked out by `integration/grants.js`
+
+The checks take every figure the fund keeps from the fund's own getters, not from the events: a proposal's votes and tokens (`getProposalInfo`), a period's funds, slate and `fundingVotePowerCast` (`getDistributionPeriodInfo`), each voter's power, screening votes, funding votes and reward (`getVoterInfo`, `getScreeningVotesCast`, `getFundingVotesCast`, `getDelegateReward`, `getHasClaimedRewards`), each slate's proposals, and the treasury. A mapping that counts differently from the contract disagrees with it here. The script also requires the fund's books to add up: what each voter spent must be the cost of their funding votes.
+
+The AJNA token's delegation and the burn wrapper are not in the recording. Their events outnumber the fund's two to one (1,501 delegation events and 175 transfers of the wrapped token, 79 of them wraps), and their handlers copy an event's values into an entity: the unit tests cover them, and a graph-node checks them against the token itself, below.
+
+History does not change, so recording again at the same block produces the same file. Record a later block to take in periods that have happened since. The file is written in the calls of `tests/utils/grant-replay.ts`, with accounts and proposal ids in tables: written out in full it is two megabytes, which the AssemblyScript compiler does not survive.
 
 ### A graph-node
 
@@ -343,7 +440,7 @@ Matchstick does not check everything a graph-node does: that each data source li
 
 - the recorded test's checks of the chain's final state, against the entities the graph-node serves
 - for every `Pool`, `Bucket`, `Lend`, `Loan` and `PositionLend`, the fields read from the contracts, against the chain at the block the entity says it was refreshed in. These drift between events, so the recorded test cannot check them. Where the contracts offer another way to a value than the reader the mappings use, that way is taken: a token's `balanceOf` for a pool's balances, the pool's own `bucketInfo` for a bucket. A `Lend` refreshed in a block its reader could not be read in is checked against the pool's own getters.
-- what the subgraph must hold after the hostile transactions: each hostile token's name, symbol and decimals, the pool whose readers its token broke, the allowances and the transferors
+- what the subgraph must hold after the hostile transactions: each hostile token's name, symbol and decimals, the pool whose readers its token broke, the allowances and the transferors, and the grant fund entities the stand-in's events lead to
 
 `deploy` leaves the package configured for the local chain. Run `yarn configure <network>` and `yarn codegen` again before building for a real network or running the tests.
 
@@ -369,8 +466,28 @@ export CHAIN_RPC=http://192.168.5.2:8545
 
 `limactl stop ajna-graph` stops the VM, and `limactl delete ajna-graph` removes it.
 
+### The grant fund on mainnet
+
+The local chain has only a stand-in for the grant fund. The real one, with the token and the wrapper, has years of history on mainnet, and `config/mainnet.json` renders a subgraph of those three alone. The same graph-node indexes it:
+
+```
+CHAIN_NETWORK=mainnet CHAIN_RPC=<mainnet archive endpoint> ./scripts/local-graph-node.sh up
+yarn configure mainnet && yarn codegen && yarn build
+yarn graph create --node http://localhost:8020 ajna-v3
+yarn graph deploy --node http://localhost:8020 --ipfs http://localhost:5001 ajna-v3
+RPC_URL=<mainnet archive endpoint> node integration/reconcile.js http://localhost:8000/subgraphs/name/ajna-v3 config/mainnet.json
+```
+
+graph-node v0.45.0 indexed it from the token's deployment at block 15478977 to the head of the chain, in good health. `reconcile.js` then made the checks of `integration/grants.js` at the last block indexed, 26531592: 5,098 checks, and every one agreed. They are the recorded test's checks of the fund, and for each of the 204 accounts the three contracts' events name, whom the token says its votes are delegated to (`delegates`) and the votes it holds (`getVotes`).
+
+- The three contracts emit about 2,400 events the subgraph handles in 11 million blocks, so syncing is nearly all looking for logs, and how many blocks graph-node asks an endpoint for at a time decides how long it takes. With `GRAPH_ETHEREUM_MAX_BLOCK_RANGE_SIZE=200000` in the graph-node service's environment, which the compose file does not set, it asked for logs 67 times and the sync took six minutes.
+- A public endpoint that limits how fast it is called makes `reconcile.js` slow: it reads the fund several thousand times at one block. It waits and asks again, so it finishes.
+
 ## Known issues
 
 - A token can slow indexing down, though not stop it. Every event of its pool has the readers call it, and a call can be made to use all the gas graph-node allows a read. A node that gives up on such a call with a timeout, where geth reports it out of gas, would stall the subgraph: graph-node takes a timeout for a failure to reach the node, and asks again.
 - A `TransferLP` that names thousands of buckets and moves LP costs several reads for each bucket. A call that names thousands of LP transferors, borrower delegates or allowance indexes costs a store lookup for each. Each is bounded by the gas its transaction pays for.
+- A proposal's description is stored whole. The fund takes a description of any length, bounded only by the gas its proposer pays, and a query that lists proposals with their descriptions returns all of it. The longest on mainnet so far is 266 characters.
+- The AJNA token's transfers are not indexed, so the subgraph does not know an account's balance, only the votes delegated to it. Indexing them would add an event for every transfer of AJNA since 2022.
+- The grant fund's test suites need a config that names a grant fund: see [Setup](#setup).
 - On Linux, `yarn test` runs on x64 Ubuntu 22 and 24 only. graph-cli downloads the Matchstick binary built for Ubuntu 22 on both, and has none for other distributions or for arm64. CI runs it on Ubuntu 22.04; Ubuntu 24 has not been tried.

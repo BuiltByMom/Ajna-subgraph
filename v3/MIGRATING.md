@@ -31,7 +31,91 @@ The v3 subgraph is a separate deployment with its own schema. It follows the v3 
 | `lup` on `AddQuoteToken`, `MoveQuoteToken`, `RemoveQuoteToken`, `DrawDebt`, `RepayDebt` | Gone |
 | `token.name`, `token.symbol` | Cut to 128 characters. `unknown` when the token gives neither. |
 | `token.decimals` | What the token reported when its first pool was deployed, always 0 to 18. `token.totalSupply` and `token.tokenType` are gone. |
-| ERC721 pools, the grant fund, the AJNA token, the burn wrapper | Not in this subgraph |
+| ERC721 pools | Not in this subgraph |
+| The grant fund, AJNA delegation, the burn wrapper | Indexed on a network that has them: see [The grant fund](#the-grant-fund) |
+
+## The grant fund
+
+The grant fund, the AJNA token and the burn wrapper are the same contracts as before, and most queries carry over: the entities keep their names, and the lists that became derived fields are queried the same way. What follows is what does not carry over.
+
+Field names:
+
+| v2 | v3 |
+| --- | --- |
+| `Proposal.id` built from the proposal id, lowest byte first | The proposal id as 32 bytes, highest byte first. Or filter: `proposals(where: { proposalId: "..." })`. |
+| `DistributionPeriodVote.initialScreeningStageVotingPowerRecordedPostVote` | `screeningVotingPower` |
+| `DistributionPeriodVote.remainingScreeningStageVotingPowerRecordedPostVote` | `screeningVotingPower` less `screeningVotesCast` |
+| `DistributionPeriodVote.initialFundingStageVotingPowerRecordedPostVote` | `fundingVotingPower` |
+| `DistributionPeriodVote.remainingFundingStageVotingPowerRecordedPostVote` | `fundingRemainingVotingPower` |
+| `DelegateRewardClaimed.delegateeAddress_`, `rewardClaimed_` | `delegatee`, `rewardClaimed` (now a decimal number of AJNA) |
+| `FundedSlateUpdated.distributionId_`, `fundedSlateHash_` | `distribution`, `fundedSlate` |
+| `FundTreasury.amount` in the token's smallest unit | A decimal number of AJNA |
+| `ProposalCreated.targets`, `values`, `signatures`, `calldatas`, `description` | `proposal.params` and `proposal.description` |
+| `VoteCast.voter`, `proposalId` | Still there, with `proposal`, `stage` and the `screeningVote` or `fundingVote` the vote added to |
+| `BurnWrap.wrapper` | `BurnWrap.account` |
+| `Account.proposalsExecuted` | Gone: the fund does not record who executed a proposal. `proposal.executed` says whether it was. |
+
+Values that differ from what the v2 subgraph serves for the same history:
+
+- `GrantFund.treasury` is the fund's own treasury: AJNA that no distribution period has set aside. A delegate reward or an executed proposal is paid out of a period's funds and does not change it.
+- `DistributionPeriod.fundsAvailable` is what the fund set aside: 3% of the treasury as it was before the period's funds were taken out of it.
+- `DistributionPeriod.screeningVotesCast` is in whole votes, like every other vote count.
+- `DistributionPeriod.delegationRewardsClaimed` counts a reward in the period it was earned in, which the event names. Rewards are claimed after a period ends, so that is usually not the period current at the time.
+- `DistributionPeriod.fundingVotePowerUsed` is the funding voting power the period's voters have spent. `fundingVotePowerCast` is new, and is the figure the fund divides delegate rewards by.
+- `DistributionPeriodVote`'s voting power fields are the fund's own figures for the voter. The funding fields are 0 until the voter's first funding vote, as they are in the fund.
+- `FundingVote.votingPowerUsed` is the cost of the voter's votes on the proposal: the square of their total.
+- `ScreeningVote.votesCast`, `FundingVote.votesCast` and `Account.proposalsCreated` list their entries.
+- `Account.delegatedTo` is null for an account that took its delegation back.
+- A vote in the last block of a screening stage is a screening vote.
+
+A distribution period with its proposals and the leading slate:
+
+```graphql
+{
+  distributionPeriods(where: { distributionId: "11" }) {
+    startBlock
+    screeningStageEndBlock
+    fundingStageEndBlock
+    endBlock
+    fundsAvailable
+    screeningVotesCast
+    fundingVotePowerUsed
+    proposals(orderBy: screeningVotesReceived, orderDirection: desc) {
+      proposalId
+      description
+      totalTokensRequested
+      screeningVotesReceived
+      fundingVotesReceived
+      executed
+      params { recipient tokensRequested }
+    }
+    topSlate { proposals { proposalId } totalTokensRequested }
+  }
+}
+```
+
+What an account has done in the grant fund, and whom its votes are delegated to:
+
+```graphql
+{
+  account(id: "0x70997970c51812dc3a010c7d01b50e0d17dc79c8") {
+    delegatedTo { id }
+    delegatedFrom { id }
+    tokensDelegated
+    rewardsClaimed
+    distributionPeriodVotes {
+      distribution { distributionId }
+      screeningVotingPower
+      screeningVotesCast
+      fundingVotingPower
+      fundingRemainingVotingPower
+      hasClaimedReward
+      rewardClaimed
+      fundingVotes { proposal { proposalId } totalVotesCast votingPowerUsed }
+    }
+  }
+}
+```
 
 ## Queries
 

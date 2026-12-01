@@ -2,9 +2,10 @@
 # Builds the local chain the integration tests stand on: an anvil node with the Ajna v3
 # contracts deployed and driven through every event the subgraph handles (integration/scenario.js).
 #
-#   ./scripts/local-chain.sh start <ajna-v3 checkout>    build the chain, attack it with hostile tokens
-#                                                        and arguments (integration/hostile.js), and
-#                                                        leave the node running
+#   ./scripts/local-chain.sh start <ajna-v3 checkout>    build the chain, attack it with hostile tokens,
+#                                                        arguments and a stand-in for the grant fund
+#                                                        (integration/hostile.js), and leave the node
+#                                                        running
 #   ./scripts/local-chain.sh record <ajna-v3 checkout>   build the chain, record it into
 #                                                        tests/recorded/local-chain.test.ts, and stop
 #   ./scripts/local-chain.sh stop                        stop a node left running by start
@@ -107,9 +108,11 @@ start() {
   node integration/scenario.js "$CHECKOUT"
 }
 
-# The token integration/hostile.js deploys, built with the compiler the checkout's build installed,
-# and the transactions that use it. They come after the scenario's last block, so the chain up to
-# there, which is what a recording holds, is the same with or without them.
+# The contracts integration/hostile.js deploys, built with the compiler the checkout's build
+# installed, and the transactions that use them. They come after the scenario's last block, so the
+# chain up to there, which is what a recording holds, is the same with or without them. The script
+# also adds its stand-ins for the grant fund, the AJNA token and the burn wrapper to the chain's
+# subgraph config.
 attack() {
   forge build --root integration/hostile --out "${PWD}/${OUT}/hostile/forge_out" \
     --cache-path "${PWD}/${OUT}/hostile/cache" > /dev/null

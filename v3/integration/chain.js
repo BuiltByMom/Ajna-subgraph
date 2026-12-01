@@ -94,7 +94,8 @@ class Chain {
   }
 
   // Many requests in one round trip: [{ method, params }]. Returns one { result } or { error }
-  // for each, in order.
+  // for each, in order. An endpoint that limits how fast it is called refuses the whole batch
+  // with a single answer, and is waited for and asked again.
   async batch(requests) {
     if (requests.length === 0) return []
     const first = this.nextId
@@ -104,15 +105,24 @@ class Chain {
       method: request.method,
       params: request.params
     }))
-    const response = await fetch(this.url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body)
-    })
-    const answers = await response.json()
-    const ordered = new Array(requests.length)
-    for (const answer of answers) ordered[answer.id - first] = answer
-    return ordered
+    for (let attempt = 0; ; attempt++) {
+      const response = await fetch(this.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body)
+      })
+      const answers = response.status === 429 ? null : await response.json()
+      if (Array.isArray(answers)) {
+        const ordered = new Array(requests.length)
+        for (const answer of answers) ordered[answer.id - first] = answer
+        return ordered
+      }
+      const message = answers && answers.error ? answers.error.message || "" : "too many requests"
+      if (!/rate limit|too many requests/i.test(message) || attempt >= 10) {
+        throw new Error(`a batch of ${requests.length} requests was refused: ${message}`)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** Math.min(attempt, 5)))
+    }
   }
 
   // why a call reverted, from the error data a node returns

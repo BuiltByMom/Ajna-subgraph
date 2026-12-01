@@ -24,6 +24,11 @@
 // On the local chain it then makes the checks integration/hostile.js left in
 // integration/.out/hostile.json, at the block that script ended at: what the subgraph must hold
 // after tokens and arguments chosen to break an indexer.
+//
+// On a real network whose config names a grant fund ("grants"), it makes the checks of
+// integration/grants.js as well: the grant fund, AJNA delegation and burn wrapper entities
+// against what those contracts answer at the last block indexed. A config may name a grant fund
+// and no deployment.
 const fs = require("fs")
 const path = require("path")
 
@@ -32,6 +37,7 @@ const { Interface } = require("@ethersproject/abi")
 const { Chain, interfaceOf } = require("./chain")
 const { decodedEvents } = require("./events")
 const { decimal, expectations } = require("./expected")
+const { grantEvents, grantExpectations } = require("./grants")
 
 const OUT = path.join(__dirname, ".out")
 
@@ -93,6 +99,7 @@ async function main() {
 
   let scenario
   let chain
+  let grants
   if (configFile) {
     // a real network: its deployments from the config, its pools from the factories, and
     // everything compared at the last block the subgraph has indexed
@@ -100,8 +107,10 @@ async function main() {
     chain = new Chain(process.env.RPC_URL)
     const config = JSON.parse(fs.readFileSync(configFile, "utf8"))
     const lower = (address) => address.toLowerCase()
+    grants = config.grants
     scenario = {
       headBlock: meta.block.number,
+      // with no deployment there is no block to look for pool events from, and none are looked for
       startBlock: Math.min(...config.deployments.map((deployment) => deployment.factory.startBlock)),
       deployments: config.deployments.map((deployment) => ({
         factory: { address: lower(deployment.factory.address) },
@@ -187,12 +196,24 @@ async function main() {
         continue
       }
 
-      const selection = (await isReference(check.entity, check.field)) ? `${check.field} { id }` : check.field
+      const reference = await isReference(check.entity, check.field)
+      const selection = reference ? `${check.field} { id }` : check.field
       const found = (await graphql(url, `{ ${name}(id: "${check.id}", ${at}) { ${selection} } }`))[name]
       if (found === null) {
         failures.push(`${check.entity} ${check.id}: missing`)
-      } else if (normalized(found[check.field]) !== check.value) {
-        failures.push(`${check.entity} ${check.id} ${check.field}: ${normalized(found[check.field])}, expected ${check.value}`)
+        continue
+      }
+      let actual = normalized(found[check.field])
+      let expected = check.value
+      if (reference && Array.isArray(found[check.field]) && expected !== null) {
+        // A graph-node returns the entities a list refers to in the order of their ids, whatever
+        // order the list holds them in, so only which entities they are can be compared.
+        const inIdOrder = (text) => `[${text.slice(1, -1).split(", ").filter((id) => id !== "").sort().join(", ")}]`
+        actual = inIdOrder(actual)
+        expected = inIdOrder(expected)
+      }
+      if (actual !== expected) {
+        failures.push(`${check.entity} ${check.id} ${check.field}: ${actual}, expected ${expected}`)
       }
     }
   }
@@ -374,6 +395,19 @@ async function main() {
       (unread === 0 ? "" : ` (${unread} entities have not been read from the contracts yet)`) +
       (byPool === 0 ? "" : ` (${byPool} of the lends read from the pool itself, in a block its reader could not be read in)`)
   )
+
+  /*******************************************/
+  /*** The grant fund, on a network with one ***/
+  /*******************************************/
+
+  if (grants) {
+    const before = failures.length
+    const grantChecks = await grantExpectations(chain, grants, await grantEvents(chain, grants, head), head)
+    await run(grantChecks, at)
+    console.log(
+      `${grantChecks.length - (failures.length - before)} of ${grantChecks.length} grant fund checks agree with the chain at block ${head}`
+    )
+  }
 
   /******************************************/
   /*** Hostile tokens and arguments, local ***/

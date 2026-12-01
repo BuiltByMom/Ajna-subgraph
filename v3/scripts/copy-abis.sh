@@ -5,6 +5,10 @@
 #   ./scripts/copy-abis.sh <ajna-v3 checkout>   build the checkout, copy the ABIs, rewrite the lock
 #   ./scripts/copy-abis.sh --check              verify abis/ still matches the lock (needs no checkout)
 #
+# The grant fund, the AJNA token and the burn wrapper are deployed contracts that do not change.
+# Their ABIs in abis/grants/ are not copied by this script: they are as ajna-grants builds them at
+# the commit abis/grants/ajna-grants.lock.json records, and --check verifies they still are.
+#
 # Requires jq, plus forge (Foundry) to copy.
 set -euo pipefail
 
@@ -19,6 +23,7 @@ fi
 
 cd "$(dirname "$0")/.."
 LOCK="abis/ajna-v3.lock.json"
+GRANTS_LOCK="abis/grants/ajna-grants.lock.json"
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -47,6 +52,23 @@ check() {
     exit 1
   fi
   echo "abis/ matches ajna-v3 $(jq -r '.commit' "$LOCK")"
+
+  local name
+  while IFS= read -r name; do
+    local file="abis/grants/${name}"
+    if [ ! -f "$file" ]; then
+      echo "missing ${file}" >&2
+      failed=1
+    elif [ "$(sha256 "$file")" != "$(jq -r --arg file "$name" '.abis[$file]' "$GRANTS_LOCK")" ]; then
+      echo "${file} does not match ${GRANTS_LOCK}" >&2
+      failed=1
+    fi
+  done < <(jq -r '.abis | keys[]' "$GRANTS_LOCK")
+  if [ "$failed" -ne 0 ]; then
+    echo "The ABIs in abis/grants/ are those of deployed contracts: restore them, or record what replaced them in ${GRANTS_LOCK}." >&2
+    exit 1
+  fi
+  echo "abis/grants/ matches ajna-grants $(jq -r '.commit' "$GRANTS_LOCK")"
 }
 
 if [ "$CHECKOUT" = "--check" ]; then

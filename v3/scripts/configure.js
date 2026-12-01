@@ -8,6 +8,9 @@
 // The checks cover what `graph build` does not: an ABI event that no handler is registered for
 // (so a contract change cannot add an event unnoticed), and a handler named in the manifest that
 // its mapping file does not export.
+//
+// A config may name the network's grant fund, AJNA token and burn wrapper under "grants". Their
+// data sources are left out of the manifest of a network that has none.
 const fs = require("fs")
 const path = require("path")
 const Mustache = require("mustache")
@@ -18,6 +21,15 @@ const ADDRESS = /^0x[0-9a-fA-F]{40}$/
 
 // the output is YAML and TypeScript, not HTML
 Mustache.escape = (text) => text
+
+// Events left out on purpose. Every other event of an ABI the manifest names needs a handler.
+const NOT_INDEXED = {
+  // every transfer and approval of AJNA on the network: only delegation is indexed
+  AjnaToken: ["Approval(indexed address,indexed address,uint256)", "Transfer(indexed address,indexed address,uint256)"],
+  // the wrapped token is indexed for its mints, which are the wraps
+  BurnWrappedAjna: ["Approval(indexed address,indexed address,uint256)"],
+}
+const GRANT_CONTRACTS = ["grantFund", "ajnaToken", "burnWrappedAjna"]
 
 function fail(message) {
   console.error(`configure: ${message}`)
@@ -45,12 +57,34 @@ function contract(value, where) {
   return { address: address(value.address, `${where}.address`), startBlock: value.startBlock }
 }
 
+// The grant fund and the token its votes come from go together. The burn wrapper is optional.
+function grantsView(grants) {
+  if (grants === undefined) return null
+  if (grants === null || typeof grants !== "object" || Array.isArray(grants)) {
+    fail(`"grants" must be an object naming grantFund, ajnaToken and, where there is one, burnWrappedAjna`)
+  }
+  // a misspelt key would leave a contract out without a word
+  const unknown = Object.keys(grants).find((key) => key !== "description" && !GRANT_CONTRACTS.includes(key))
+  if (unknown) fail(`grants.${unknown} is not one of ${GRANT_CONTRACTS.join(", ")}`)
+
+  const view = {
+    grantFund: contract(grants.grantFund, "grants.grantFund"),
+    ajnaToken: contract(grants.ajnaToken, "grants.ajnaToken"),
+  }
+  if (grants.burnWrappedAjna !== undefined) {
+    view.burnWrappedAjna = contract(grants.burnWrappedAjna, "grants.burnWrappedAjna")
+  }
+  return view
+}
+
 function buildView(config, configFile) {
   if (typeof config.network !== "string" || config.network === "") {
     fail(`"network" must name the network`)
   }
-  if (!Array.isArray(config.deployments) || config.deployments.length === 0) {
-    fail(`"deployments" must list at least one deployment`)
+  if (!Array.isArray(config.deployments)) fail(`"deployments" must be a list`)
+  // a network the pools are not deployed on yet can still have its grant fund indexed
+  if (config.deployments.length === 0 && config.grants === undefined) {
+    fail(`"deployments" must list at least one deployment, unless "grants" names a grant fund`)
   }
 
   const deployments = config.deployments.map((entry, i) => {
@@ -68,12 +102,15 @@ function buildView(config, configFile) {
     }
   })
 
+  const grants = grantsView(config.grants)
+
   // handlers find their deployment by the address that emitted the event, so each must appear once
   const emitters = deployments.flatMap((d) => [d.factory.address, d.positionManager.address])
+  if (grants) emitters.push(...Object.values(grants).map((entry) => entry.address))
   const repeated = emitters.find((emitter, i) => emitters.indexOf(emitter) !== i)
-  if (repeated) fail(`${repeated} is listed as a factory or PositionManager more than once`)
+  if (repeated) fail(`${repeated} is listed as a contract to index more than once`)
 
-  return { network: config.network, configFile, deployments }
+  return { network: config.network, configFile, deployments, hasDeployments: deployments.length > 0, grants }
 }
 
 // An event in the form the manifest uses, e.g. "Burn(indexed address,indexed uint256)".
@@ -93,7 +130,7 @@ function checkManifest(manifestText) {
   const problems = new Set()
   const checked = new Set()
 
-  for (const source of [...manifest.dataSources, ...manifest.templates]) {
+  for (const source of [...manifest.dataSources, ...(manifest.templates || [])]) {
     const { mapping } = source
     const abiName = source.source.abi
 
@@ -111,9 +148,18 @@ function checkManifest(manifestText) {
       .filter((item) => item.type === "event")
       .map(eventSignature)
     const handled = mapping.eventHandlers.map((entry) => entry.event)
+    const notIndexed = NOT_INDEXED[abiName] || []
     for (const signature of emitted) {
-      if (!handled.includes(signature)) {
+      if (!handled.includes(signature) && !notIndexed.includes(signature)) {
         problems.add(`${abiName} emits ${signature}, which has no handler in the manifest`)
+      }
+    }
+    for (const signature of notIndexed) {
+      if (!emitted.includes(signature)) {
+        problems.add(`${signature} is listed as not indexed but is not an event of ${abiEntry.file}`)
+      }
+      if (handled.includes(signature)) {
+        problems.add(`${signature} of ${abiName} is listed as not indexed and has a handler`)
       }
     }
     for (const signature of handled) {
@@ -155,9 +201,10 @@ function main() {
   fs.writeFileSync(path.join(ROOT, "src", "config", "deployments.ts"), deployments)
 
   const abiCommit = JSON.parse(read("abis/ajna-v3.lock.json")).commit.slice(0, 8)
+  const grants = view.grants ? (view.grants.burnWrappedAjna ? ", grant fund and burn wrapper" : ", grant fund") : ""
   console.log(
-    `configured ${view.network} from ${configFile}: ${view.deployments.length} deployment(s), ` +
-      `${handlerCount} event handlers checked against the ajna-v3 ${abiCommit} ABIs`
+    `configured ${view.network} from ${configFile}: ${view.deployments.length} deployment(s)${grants}, ` +
+      `${handlerCount} event handlers checked against the ABIs (ajna-v3 ${abiCommit})`
   )
 }
 

@@ -249,7 +249,19 @@ type Account @entity(immutable: false) {
   positions: [Position!]! @derivedFrom(field: "account")
   # The account's actions as a lender, kicker or taker, and actions on its loans and positions
   # whoever performed them. A TransferLP is not counted: the event does not say who made the call.
+  # Nor is anything below: votes, proposals, claims and delegation are not pool actions.
   txCount: BigInt!
+
+  # Grant fund and AJNA delegation, on a network whose config names them. See "Grant fund" below.
+  # Whom the account has delegated its AJNA votes to: itself, if it votes its own. Null if it
+  # never delegated, or took its delegation back.
+  delegatedTo: Account
+  delegatedFrom: [Account!]! @derivedFrom(field: "delegatedTo")
+  # Votes the account holds now: the AJNA of everyone who delegates to it (the token's getVotes).
+  tokensDelegated: BigDecimal!
+  rewardsClaimed: BigDecimal!   # delegate rewards claimed from the grant fund, over all periods
+  proposalsCreated: [Proposal!]! @derivedFrom(field: "proposer")
+  distributionPeriodVotes: [DistributionPeriodVote!]! @derivedFrom(field: "voter")
 }
 
 enum SurplusAuctionKind {
@@ -775,6 +787,266 @@ type ApprovalForAll @entity(immutable: true) {
   owner: Bytes!
   operator: Bytes!
   approved: Boolean!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+# ---------------------------------------------------------------------------------------------
+# Grant fund, AJNA delegation and the burn wrapper
+#
+# Indexed on a network whose config names them ("grants"). Elsewhere these entities stay empty.
+#
+# The grant fund pays AJNA out of its treasury in distribution periods. Each period sets aside
+# 3% of the treasury and has three stages:
+#   - screening: proposals are made and voted on, and the ten with most votes go through
+#   - funding: quadratic votes for or against those ten. A vote of n costs n squared of the
+#     voter's funding voting power
+#   - challenge: anyone may submit a slate of proposals to fund, and the slate with most funding
+#     votes that fits the budget wins
+# Once the period has ended, the proposals of the winning slate can be executed, and those who
+# voted in both stages can claim a share of a tenth of the period's funds.
+#
+# Votes and voting power are counted in AJNA: one AJNA delegated is one vote. Funding voting
+# power is a number of votes squared, so it can exceed the 34 digits BigDecimal keeps. Where
+# the subgraph does arithmetic on such a number it keeps the exact integer in a field ending in
+# Wad.
+# ---------------------------------------------------------------------------------------------
+
+type GrantFund @entity(immutable: false) {
+  id: Bytes!                    # grant fund address
+  # AJNA held that no distribution period has set aside. The contract changes it in two calls:
+  # funding the treasury, and starting a period, which returns what the last period left over
+  # and sets aside the next period's funds.
+  treasury: BigDecimal!
+  distributionPeriod: DistributionPeriod    # the latest period started, null before the first
+  distributionPeriods: [DistributionPeriod!]! @derivedFrom(field: "grantFund")
+  totalDelegationRewardsClaimed: BigDecimal!
+}
+
+type DistributionPeriod @entity(immutable: false) {
+  id: Bytes!                    # the distribution id in 4 little-endian bytes: 0x01000000 for period 1
+  grantFund: GrantFund!
+  distributionId: BigInt!
+  startBlock: BigInt!
+  screeningStageEndBlock: BigInt!   # last block of the screening stage
+  fundingStageEndBlock: BigInt!     # last block of the funding stage
+  endBlock: BigInt!                 # last block of the challenge stage, and of the period
+  # AJNA set aside for the period: 3% of the treasury when it started. A tenth of it is for
+  # delegate rewards, and proposals can be funded with the rest. Null only if the fund could not
+  # be read in any block of the period that had an event.
+  fundsAvailable: BigDecimal
+  topSlate: FundedSlate             # the leading slate, null until one is submitted
+  slatesSubmitted: [FundedSlate!]! @derivedFrom(field: "distribution")
+  proposals: [Proposal!]! @derivedFrom(field: "distribution")
+  votes: [DistributionPeriodVote!]! @derivedFrom(field: "distribution")
+  screeningVotesCast: BigDecimal!   # votes cast in the screening stage, on all proposals
+  # Funding voting power all voters have spent: the squares of their votes on each proposal.
+  fundingVotePowerUsed: BigDecimal!
+  fundingVotePowerUsedWad: BigInt!
+  # What the contract divides delegate rewards by: the square roots of the funding voting power
+  # spent, added up over the voters who also voted in the screening stage. A voter's reward is
+  # a tenth of fundsAvailable, times the square root of the power they spent, over this.
+  fundingVotePowerCast: BigDecimal!
+  delegationRewardsClaimed: BigDecimal!
+  totalTokensDistributed: BigDecimal!   # AJNA requested by the proposals executed so far
+  updatedAtBlockNumber: BigInt!     # block fundsAvailable and fundingVotePowerCast were last read at
+}
+
+type Proposal @entity(immutable: false) {
+  id: Bytes!                    # the proposal id as 32 big-endian bytes
+  proposalId: BigInt!
+  proposer: Account!
+  # As graph-node decodes it: bytes that are not UTF-8 become replacement characters.
+  description: String!
+  distribution: DistributionPeriod!
+  executed: Boolean!
+  screeningVotesReceived: BigDecimal!
+  fundingVotesReceived: BigDecimal!     # votes for less votes against: can be negative
+  fundingVotesPositive: BigDecimal!     # votes for
+  fundingVotesNegative: BigDecimal!     # votes against, as a negative number
+  totalTokensRequested: BigDecimal!     # AJNA the proposal's transfers add up to
+  params: [ProposalParams!]! @derivedFrom(field: "proposal")
+}
+
+# One transfer of AJNA a proposal asks for. The contract accepts no other kind of call.
+type ProposalParams @entity(immutable: false) {
+  id: Bytes!                    # $proposalId + '|' + $index
+  proposal: Proposal!
+  index: Int!                   # position in the proposal's list of calls
+  target: Bytes!                # always the AJNA token
+  value: BigInt!                # always 0
+  calldata: Bytes!              # transfer(recipient, tokensRequested)
+  recipient: Bytes!
+  tokensRequested: BigDecimal!
+}
+
+# What one account has done in one distribution period.
+type DistributionPeriodVote @entity(immutable: false) {
+  id: Bytes!                    # $voter + '|' + $distributionPeriodId
+  voter: Account!
+  distribution: DistributionPeriod!
+  # Votes the account could cast in the screening stage: the fewer of the votes it held one
+  # block and 34 blocks before the period started. Null until the fund could be read.
+  screeningVotingPower: BigDecimal
+  screeningVotesCast: BigDecimal!
+  # Funding voting power, and how much of it is unspent. The power is the square of the fewer
+  # of the votes the account held in the last block of the screening stage and 33 blocks before.
+  # Both are 0 until the account's first funding vote, as they are in the contract.
+  fundingVotingPower: BigDecimal!
+  fundingRemainingVotingPower: BigDecimal!
+  screeningVotes: [ScreeningVote!]! @derivedFrom(field: "distributionPeriodVote")
+  fundingVotes: [FundingVote!]! @derivedFrom(field: "distributionPeriodVote")
+  hasClaimedReward: Boolean!
+  rewardClaimed: BigDecimal!    # the delegate reward claimed, which can be 0
+  updatedAtBlockNumber: BigInt! # block the funding voting power was last read at, 0 if never
+}
+
+# An account's screening votes on one proposal.
+type ScreeningVote @entity(immutable: false) {
+  id: Bytes!                    # $proposalId + 'screening' + $voter + $distributionPeriodId
+  distribution: DistributionPeriod!
+  distributionPeriodVote: DistributionPeriodVote!
+  voter: Account!
+  proposal: Proposal!
+  totalVotesCast: BigDecimal!
+  votesCast: [VoteCast!]! @derivedFrom(field: "screeningVote")
+}
+
+# An account's funding votes on one proposal. A voter can add to a vote but not change its
+# direction.
+type FundingVote @entity(immutable: false) {
+  id: Bytes!                    # $proposalId + 'funding' + $voter + $distributionPeriodId
+  distribution: DistributionPeriod!
+  distributionPeriodVote: DistributionPeriodVote!
+  voter: Account!
+  proposal: Proposal!
+  totalVotesCast: BigDecimal!   # negative when the votes are against
+  totalVotesCastWad: BigInt!
+  votingPowerUsed: BigDecimal!  # totalVotesCast squared: what these votes cost the voter
+  votesCast: [VoteCast!]! @derivedFrom(field: "fundingVote")
+}
+
+# A slate that led its distribution period when it was submitted. Only a slate that beats the
+# leading one is recorded by the contract.
+type FundedSlate @entity(immutable: false) {
+  id: Bytes!                    # the slate hash: keccak256 of the abi-encoded list of proposal ids
+  distribution: DistributionPeriod!
+  proposals: [Proposal!]!       # at most ten, which a query returns in the order of their ids. Empty only if the fund could not be read
+  totalTokensRequested: BigDecimal!
+  totalFundingVotesReceived: BigDecimal!
+  updateBlock: BigInt!
+}
+
+enum VoteStage {
+  Screening
+  Funding
+}
+
+type DistributionPeriodStarted @entity(immutable: true) {
+  id: Bytes!                    # transaction hash + log index
+  distribution: DistributionPeriod!
+  startBlock: BigInt!
+  endBlock: BigInt!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+type FundTreasury @entity(immutable: true) {
+  id: Bytes!
+  amount: BigDecimal!
+  treasuryBalance: BigDecimal!  # the treasury after the funding
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+# The proposal's calls and description are on Proposal and ProposalParams.
+type ProposalCreated @entity(immutable: true) {
+  id: Bytes!
+  proposal: Proposal!
+  proposer: Bytes!
+  startBlock: BigInt!           # the block the proposal was made in
+  endBlock: BigInt!             # the last block of its distribution period
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+# One vote. The contract emits the same event in both stages, and never gives a reason.
+type VoteCast @entity(immutable: true) {
+  id: Bytes!
+  voter: Bytes!
+  proposal: Proposal!
+  proposalId: BigInt!
+  stage: VoteStage!
+  support: Int!                 # 1 for, 0 against. Screening votes are always for
+  weight: BigDecimal!           # votes cast by this event, never negative
+  reason: String!
+  screeningVote: ScreeningVote  # the voter's screening votes on the proposal, if cast in that stage
+  fundingVote: FundingVote      # the voter's funding votes on the proposal, if cast in that stage
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+type FundedSlateUpdated @entity(immutable: true) {
+  id: Bytes!
+  distribution: DistributionPeriod!
+  fundedSlate: FundedSlate!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+type ProposalExecuted @entity(immutable: true) {
+  id: Bytes!
+  proposal: Proposal!
+  proposalId: BigInt!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+type DelegateRewardClaimed @entity(immutable: true) {
+  id: Bytes!
+  delegatee: Bytes!
+  distribution: DistributionPeriod!
+  rewardClaimed: BigDecimal!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+# AJNA token: an account chose whom its votes go to. toDelegate is the zero address when it
+# took them back.
+type DelegateChanged @entity(immutable: true) {
+  id: Bytes!
+  delegator: Bytes!
+  fromDelegate: Bytes!
+  toDelegate: Bytes!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+# AJNA token: the votes an account holds changed, through a delegation or a transfer.
+type DelegateVotesChanged @entity(immutable: true) {
+  id: Bytes!
+  delegate: Bytes!
+  previousBalance: BigDecimal!
+  newBalance: BigDecimal!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+# AJNA burned for the same amount of the burn wrapper's token (bwAJNA), which cannot be unwrapped.
+type BurnWrap @entity(immutable: true) {
+  id: Bytes!
+  account: Account!             # whose AJNA was burned, and who received the wrapped token
+  amount: BigDecimal!
   blockNumber: BigInt!
   blockTimestamp: BigInt!
   transactionHash: Bytes!

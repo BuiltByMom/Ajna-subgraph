@@ -1,5 +1,5 @@
-import { createMockedFunction } from "matchstick-as"
-import { Address, BigInt, Bytes, ethereum } from "@graphprotocol/graph-ts"
+import { assert, createMockedFunction } from "matchstick-as"
+import { Address, BigInt, Bytes, ValueKind, ethereum, store } from "@graphprotocol/graph-ts"
 
 // Building blocks for tests generated from a recorded chain (integration/record.js): contract
 // reads mocked with what the chain returned, and events placed where the chain emitted them.
@@ -40,6 +40,19 @@ export function AA(hexes: string[]): ethereum.Value {
     values.push(Address.fromString(hexes[i]))
   }
   return ethereum.Value.fromAddressArray(values)
+}
+
+export function SA(texts: string[]): ethereum.Value {
+  return ethereum.Value.fromStringArray(texts)
+}
+
+// an array of byte strings of any length, such as a proposal's calldatas
+export function BA(hexes: string[]): ethereum.Value {
+  const values: Bytes[] = []
+  for (let i = 0; i < hexes.length; i++) {
+    values.push(Bytes.fromHexString(hexes[i]))
+  }
+  return ethereum.Value.fromBytesArray(values)
 }
 
 export function T(values: ethereum.Value[]): ethereum.Value {
@@ -96,4 +109,16 @@ export function place(
   event.transaction.hash = Bytes.fromHexString(transactionHash)
   event.logIndex = BigInt.fromI32(logIndex)
   event.parameters = parameters
+}
+
+// An entity's nullable field that holds nothing. assert.fieldEquals cannot say so: a field set to
+// null is not in the stored entity at all.
+export function unset(entityType: string, id: string, field: string): void {
+  const entity = store.get(entityType, id)
+  if (entity == null) {
+    assert.assertTrue(false, entityType + " " + id + " is not in the store")
+    return
+  }
+  const value = entity.get(field)
+  assert.assertTrue(value === null || value.kind == ValueKind.NULL, entityType + " " + id + " has a " + field)
 }

@@ -27,5 +27,20 @@
       "poolInfoUtils": "0x00000000000000000000000000000000000000b2",
       "poolInfoUtilsMulticall": "0x00000000000000000000000000000000000000c2"
     }
-  ]
+  ],
+  "grants": {
+    "description": "placeholder addresses: a grant fund, its token and a burn wrapper",
+    "grantFund": {
+      "address": "0x00000000000000000000000000000000000000d1",
+      "startBlock": 50
+    },
+    "ajnaToken": {
+      "address": "0x00000000000000000000000000000000000000d2",
+      "startBlock": 10
+    },
+    "burnWrappedAjna": {
+      "address": "0x00000000000000000000000000000000000000d3",
+      "startBlock": 20
+    }
+  }
 }

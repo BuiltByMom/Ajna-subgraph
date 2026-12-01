@@ -94,6 +94,104 @@ dataSources:
           handler: handleTransfer
       file: ./src/mappings/position-manager.ts
 {{/deployments}}
+{{#grants}}
+  - kind: ethereum
+    name: GrantFund
+    network: {{network}}
+    source:
+      abi: GrantFund
+      address: "{{grantFund.address}}"
+      startBlock: {{grantFund.startBlock}}
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.7
+      language: wasm/assemblyscript
+      entities:
+        - Account
+        - DelegateRewardClaimed
+        - DistributionPeriod
+        - DistributionPeriodStarted
+        - DistributionPeriodVote
+        - FundTreasury
+        - FundedSlate
+        - FundedSlateUpdated
+        - FundingVote
+        - GrantFund
+        - Proposal
+        - ProposalCreated
+        - ProposalExecuted
+        - ProposalParams
+        - ScreeningVote
+        - VoteCast
+      abis:
+        - name: GrantFund
+          file: ./abis/grants/GrantFund.json
+      eventHandlers:
+        - event: DelegateRewardClaimed(indexed address,indexed uint256,uint256)
+          handler: handleDelegateRewardClaimed
+        - event: DistributionPeriodStarted(indexed uint256,uint256,uint256)
+          handler: handleDistributionPeriodStarted
+        - event: FundTreasury(uint256,uint256)
+          handler: handleFundTreasury
+        - event: FundedSlateUpdated(indexed uint256,indexed bytes32)
+          handler: handleFundedSlateUpdated
+        - event: ProposalCreated(uint256,address,address[],uint256[],string[],bytes[],uint256,uint256,string)
+          handler: handleProposalCreated
+        - event: ProposalExecuted(uint256)
+          handler: handleProposalExecuted
+        - event: VoteCast(indexed address,uint256,uint8,uint256,string)
+          handler: handleVoteCast
+      file: ./src/mappings/grant-fund.ts
+  # The token's transfers and approvals are not indexed: see NOT_INDEXED in scripts/configure.js.
+  - kind: ethereum
+    name: AjnaToken
+    network: {{network}}
+    source:
+      abi: AjnaToken
+      address: "{{ajnaToken.address}}"
+      startBlock: {{ajnaToken.startBlock}}
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.7
+      language: wasm/assemblyscript
+      entities:
+        - Account
+        - DelegateChanged
+        - DelegateVotesChanged
+      abis:
+        - name: AjnaToken
+          file: ./abis/grants/AjnaToken.json
+      eventHandlers:
+        - event: DelegateChanged(indexed address,indexed address,indexed address)
+          handler: handleDelegateChanged
+        - event: DelegateVotesChanged(indexed address,uint256,uint256)
+          handler: handleDelegateVotesChanged
+      file: ./src/mappings/ajna-token.ts
+{{#burnWrappedAjna}}
+  - kind: ethereum
+    name: BurnWrappedAjna
+    network: {{network}}
+    source:
+      abi: BurnWrappedAjna
+      address: "{{burnWrappedAjna.address}}"
+      startBlock: {{burnWrappedAjna.startBlock}}
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.7
+      language: wasm/assemblyscript
+      entities:
+        - Account
+        - BurnWrap
+      abis:
+        - name: BurnWrappedAjna
+          file: ./abis/grants/BurnWrappedAjna.json
+      eventHandlers:
+        - event: Transfer(indexed address,indexed address,uint256)
+          handler: handleTransfer
+      file: ./src/mappings/burn-wrapped-ajna.ts
+{{/burnWrappedAjna}}
+{{/grants}}
+{{#hasDeployments}}
 templates:
   - kind: ethereum
     name: ERC20Pool
@@ -200,3 +298,4 @@ templates:
         - event: UpdateInterestRate(uint256,uint256)
           handler: handleUpdateInterestRate
       file: ./src/mappings/erc-20-pool.ts
+{{/hasDeployments}}

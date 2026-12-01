@@ -2,13 +2,15 @@ import { Bytes } from "@graphprotocol/graph-ts"
 
 import { Account } from "../../generated/schema"
 
-import { ONE_BI, ZERO_BI } from "./constants"
+import { ONE_BI, ZERO_BD, ZERO_BI } from "./constants"
 
 export function loadOrCreateAccount(accountId: Bytes): Account {
   let account = Account.load(accountId)
   if (account == null) {
     account = new Account(accountId)
     account.txCount = ZERO_BI
+    account.tokensDelegated = ZERO_BD
+    account.rewardsClaimed = ZERO_BD
   }
   return account
 }

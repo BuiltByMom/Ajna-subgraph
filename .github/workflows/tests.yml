@@ -71,6 +71,7 @@ jobs:
           done
 
       # A manifest with several factories must keep building, and the tests cover every deployment.
+      # The fixture also names a grant fund, without which the grant fund's suites do not compile.
       # The recorded chain skips itself under a config it does not stand on, and a skipped test
       # passes, so under this config the line it logs once it has run must be there.
       - name: Build and Test with two factories

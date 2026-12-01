@@ -1,0 +1,19 @@
+{
+  "network": "mainnet",
+  "deployments": [],
+  "grants": {
+    "description": "the grant fund, the AJNA token and the burn wrapper. The v3 pools are not deployed on mainnet yet",
+    "grantFund": {
+      "address": "0x74d5b005ca64a5C9EE3611Bdc6F6C02D93C84b2f",
+      "startBlock": 18964103
+    },
+    "ajnaToken": {
+      "address": "0x9a96ec9B57Fb64FbC60B423d1f4da7691Bd35079",
+      "startBlock": 15478977
+    },
+    "burnWrappedAjna": {
+      "address": "0x936Ab482d6bd111910a42849D3A51Ff80BB0A711",
+      "startBlock": 17913208
+    }
+  }
+}

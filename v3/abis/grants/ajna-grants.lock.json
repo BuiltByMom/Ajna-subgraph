@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/ajna-finance/ajna-grants",
+  "commit": "90c880bfb80668ca42a1fe96a91589e7599ad642",
+  "abis": {
+    "AjnaToken.json": "62af0dbded9ef55fa3554822a38f95540cea99b83eabef5f64dd671f5f002722",
+    "BurnWrappedAjna.json": "742bb5e462d89a8c21b103e0870fcdec2dd844a27d4407abfe233caab76dc12f",
+    "GrantFund.json": "08b146460eb34575d6ac2835dc999df4585ffbcc44af760ca5d72e6a72da046c"
+  }
+}
